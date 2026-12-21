@@ -54,7 +54,7 @@ function generateEndEntityCert(
     $tmpConfig = tempnam(sys_get_temp_dir(), 'ee_cfg_');
     $config = "[req]\ndefault_bits = 2048\ndistinguished_name = req_dn\nprompt = no\n\n";
     $config .= "[req_dn]\nCN = {$cn}\n\n";
-    $config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = digitalSignature\nextendedKeyUsage = clientAuth\n";
+    $config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = digitalSignature, keyEncipherment, dataEncipherment\nextendedKeyUsage = clientAuth\n";
     if ($configExtra !== '') {
         $config .= $configExtra . "\n";
     }
@@ -98,7 +98,7 @@ generateEndEntityCert(
     $caKey,
     $caCert,
     'TESTNUMBER,NONQUALIFIED,PNOEE-30303039915',
-    'certificatePolicies = 1.3.6.1.4.1.10015.17.1',
+    'certificatePolicies = 1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.1',
     $outputDir . '/non_qualified_smartid_ee.pem.crt',
     ['GN' => 'NONQUALIFIED', 'SN' => 'TESTNUMBER', 'serialNumber' => 'PNOEE-30303039915', 'C' => 'EE'],
 );
@@ -134,8 +134,8 @@ generateEndEntityCert(
 $tmpConfig = tempnam(sys_get_temp_dir(), 'ee_cfg_');
 $config = "[req]\ndefault_bits = 2048\ndistinguished_name = req_dn\nprompt = no\n\n";
 $config .= "[req_dn]\nCN = Test No DigSig\n\n";
-$config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = keyEncipherment\nextendedKeyUsage = clientAuth\n";
-$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1\n";
+$config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = keyEncipherment, dataEncipherment\nextendedKeyUsage = clientAuth\n";
+$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.1\n";
 file_put_contents($tmpConfig, $config);
 
 $eeKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
@@ -151,8 +151,8 @@ unlink($tmpConfig);
 $tmpConfig = tempnam(sys_get_temp_dir(), 'ee_cfg_');
 $config = "[req]\ndefault_bits = 2048\ndistinguished_name = req_dn\nprompt = no\n\n";
 $config .= "[req_dn]\nCN = Test No ClientAuth\n\n";
-$config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = digitalSignature\nextendedKeyUsage = serverAuth\n";
-$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1\n";
+$config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = digitalSignature, keyEncipherment, dataEncipherment\nextendedKeyUsage = serverAuth\n";
+$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.1\n";
 file_put_contents($tmpConfig, $config);
 
 $eeKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
@@ -169,7 +169,7 @@ generateEndEntityCert(
     $caKey,
     $caCert,
     'TESTNUMBER,NONPNO,EE30303039917',
-    'certificatePolicies = 1.3.6.1.4.1.10015.17.1',
+    'certificatePolicies = 1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.1',
     $outputDir . '/non_pno_serial_ee.pem.crt',
     ['GN' => 'NONPNO', 'SN' => 'TESTNUMBER', 'serialNumber' => 'EE30303039917', 'C' => 'EE'],
 );
@@ -179,7 +179,7 @@ generateEndEntityCert(
     $caKey,
     $caCert,
     'TESTNUMBER,PLAINSERIAL,12345678',
-    'certificatePolicies = 1.3.6.1.4.1.10015.17.1',
+    'certificatePolicies = 1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.1',
     $outputDir . '/plain_serial_ee.pem.crt',
     ['GN' => 'PLAINSERIAL', 'SN' => 'TESTNUMBER', 'serialNumber' => '12345678', 'C' => 'EE'],
 );
@@ -189,7 +189,7 @@ generateEndEntityCert(
     $caKey,
     $caCert,
     'TESTNUMBER,OCSPUSER,PNOEE-30303039916',
-    "certificatePolicies = 1.3.6.1.4.1.10015.17.1\nauthorityInfoAccess = OCSP;URI:http://ocsp.example.com/ocsp",
+    "certificatePolicies = 1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.1\nauthorityInfoAccess = OCSP;URI:http://ocsp.example.com/ocsp",
     $outputDir . '/ocsp_ee.pem.crt',
     ['GN' => 'OCSPUSER', 'SN' => 'TESTNUMBER', 'serialNumber' => 'PNOEE-30303039916', 'C' => 'EE'],
 );
@@ -198,8 +198,8 @@ generateEndEntityCert(
 $tmpConfig = tempnam(sys_get_temp_dir(), 'ee_cfg_');
 $config = "[req]\ndefault_bits = 2048\ndistinguished_name = req_dn\nprompt = no\n\n";
 $config .= "[req_dn]\nCN = TESTNUMBER,NOBASICCONSTRAINTS,PNOEE-30303039918\n\n";
-$config .= "[v3_ee]\nkeyUsage = digitalSignature\nextendedKeyUsage = clientAuth\n";
-$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1\n";
+$config .= "[v3_ee]\nkeyUsage = digitalSignature, keyEncipherment, dataEncipherment\nextendedKeyUsage = clientAuth\n";
+$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.1\n";
 file_put_contents($tmpConfig, $config);
 
 $eeKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
@@ -215,8 +215,8 @@ unlink($tmpConfig);
 $tmpConfig = tempnam(sys_get_temp_dir(), 'ee_cfg_');
 $config = "[req]\ndefault_bits = 2048\ndistinguished_name = req_dn\nprompt = no\n\n";
 $config .= "[req_dn]\nCN = TESTNUMBER,EXPIRED,PNOEE-30303039919\n\n";
-$config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = digitalSignature\nextendedKeyUsage = clientAuth\n";
-$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1\n";
+$config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = digitalSignature, keyEncipherment, dataEncipherment\nextendedKeyUsage = clientAuth\n";
+$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.1\n";
 file_put_contents($tmpConfig, $config);
 
 $eeKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
@@ -599,8 +599,8 @@ function derLengthBytes(string $content): string
 $tmpConfig = tempnam(sys_get_temp_dir(), 'ee_cfg_');
 $config = "[req]\ndefault_bits = 2048\ndistinguished_name = req_dn\nprompt = no\n\n";
 $config .= "[req_dn]\nCN = TESTNUMBER,DOBUSER,PNOEE-39005150001\n\n";
-$config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = digitalSignature\nextendedKeyUsage = clientAuth\n";
-$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1\n";
+$config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = digitalSignature, keyEncipherment, dataEncipherment\nextendedKeyUsage = clientAuth\n";
+$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.1\n";
 $config .= "2.5.29.9=ASN1:SEQUENCE:sda_seq\n\n";
 $config .= "[sda_seq]\nattr=SEQUENCE:dob_attr\n\n";
 $config .= "[dob_attr]\ntype=OID:1.3.6.1.5.5.7.9.1\nvalue=SET:dob_val\n\n";
@@ -630,8 +630,8 @@ unlink($tmpConfig);
 $tmpConfig = tempnam(sys_get_temp_dir(), 'ee_cfg_');
 $config = "[req]\ndefault_bits = 2048\ndistinguished_name = req_dn\nprompt = no\n\n";
 $config .= "[req_dn]\nCN = TESTNUMBER,LVDOBUSER,PNOLV-329999-00007\n\n";
-$config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = digitalSignature\nextendedKeyUsage = clientAuth\n";
-$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1\n";
+$config .= "[v3_ee]\nbasicConstraints = CA:FALSE\nkeyUsage = digitalSignature, keyEncipherment, dataEncipherment\nextendedKeyUsage = clientAuth\n";
+$config .= "certificatePolicies = 1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.1\n";
 $config .= "2.5.29.9=ASN1:SEQUENCE:sda_seq\n\n";
 $config .= "[sda_seq]\nattr=SEQUENCE:dob_attr\n\n";
 $config .= "[dob_attr]\ntype=OID:1.3.6.1.5.5.7.9.1\nvalue=SET:dob_val\n\n";

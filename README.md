@@ -772,16 +772,18 @@ $identity = $validator->validate(
 ```
 
 The validator performs the following checks:
-1. Session state is `COMPLETE` and result is `OK`
+1. Session state is `COMPLETE`, result is `OK` and the document number is present
 2. Signature protocol is `ACSP_V2`
-3. Certificate level meets the requested level (if specified)
-4. Certificate is signed by a trusted CA and within its validity period
-5. Certificate basic constraints (not a CA certificate)
-6. Certificate policies contain Smart-ID scheme OIDs
-7. Certificate key usage includes `digitalSignature`
-8. Certificate Extended Key Usage includes Smart-ID authentication or `clientAuth`
-9. `signatureAlgorithmParameters` validation (hashAlgorithm, saltLength, maskGenAlgorithm, trailerField)
-10. RSA-PSS signature verification against the ACSP_V2 payload
+3. For Web2App and App2App flows, `sessionSecretDigest` from the callback URL matches the `sessionSecret`, and `userChallengeVerifier` from the callback URL matches `signature.userChallenge` (see [Web2App flow validation](#web2app-flow-validation))
+4. Certificate level reported in the session response is `QUALIFIED` or `ADVANCED` and meets the required level. The required level is `QUALIFIED` unless `requiredCertificateLevel: CertificateLevel::ADVANCED` is passed
+5. Certificate is signed by a trusted CA and within its validity period
+6. Certificate basic constraints (not a CA certificate)
+7. Certificate policies contain the Smart-ID scheme OID together with its EU policy OID (`0.4.0.2042.1.2` for Qualified, `0.4.0.2042.1.1` for Non-Qualified), and those OIDs confirm the certificate level reported in the session response
+8. Certificate key usage includes `digitalSignature`
+9. Certificate Extended Key Usage includes Smart-ID authentication or `clientAuth`; a `clientAuth` certificate must also have the `keyEncipherment` and `dataEncipherment` key usages
+10. `serverRandom` and `userChallenge` have the expected format and `flowType` is a supported flow
+11. `signatureAlgorithmParameters` validation (hashAlgorithm, saltLength, maskGenAlgorithm, trailerField, all required)
+12. RSA-PSS signature verification against the ACSP_V2 payload
 
 ### Validating notification-based authentication
 
@@ -810,31 +812,24 @@ https://rp.example.com/callback?value=RrKjjT4aggzu27YBddX1bQ&sessionSecretDigest
 Validation steps:
 
 1. Verify that the `value` query parameter matches the random value you included when creating the callback URL.
-2. Verify `sessionSecretDigest` matches `Base64URL(SHA-256(Base64Decode(sessionSecret)))` where `sessionSecret` is from the session init response.
-3. For authentication flows, verify `userChallengeVerifier` — its SHA-256 hash (Base64URL-encoded) must match `signature.userChallenge` from the session status response.
+2. Pass `sessionSecret` (from the session init response) and `sessionSecretDigest` (from the callback URL) to `validate()`. The digest must match `Base64URL(SHA-256(Base64Decode(sessionSecret)))`.
+3. For authentication flows, pass `userChallengeVerifier` to `validate()`. Its SHA-256 hash (Base64URL-encoded) must match `signature.userChallenge` from the session status response.
+
+The `sessionSecretDigest` shows that the callback belongs to the session you started. The Smart-ID app hands `userChallengeVerifier` only to the browser or app it redirects to, so that check ties the session response to the device that completed the authentication. `validate()` throws a `ValidationException` for a Web2App or App2App response when `sessionSecret`, `sessionSecretDigest` or `userChallengeVerifier` is missing or does not match. Complete the login only in the request that received the callback.
 
 ```php
-// 1. Verify session secret from callback URL
-$validator->verifySessionSecret(
-    $sessionSecret,        // from the original session response
-    $sessionSecretDigest,  // from the callback URL query parameter
-);
-
-// 2. Verify user challenge from callback URL
-$validator->verifyUserChallenge(
-    $userChallengeVerifier,      // from the callback URL query parameter
-    $userChallengeFromResponse,  // from session status response signature.userChallenge
-);
-
-// 3. Then proceed with standard validation — pass the callback URL for Web2App signature verification
+// Standard validation — pass the callback URL and the values from the callback
 $identity = $validator->validate(
     $sessionStatus,
     $rpChallenge,
     'DEMO',
     $interactionsBase64,
-    $callbackUrl,                                 // initialCallbackUrl used in Web2App flow
+    $callbackUrl,                                   // initialCallbackUrl used in Web2App flow
     requiredCertificateLevel: CertificateLevel::QUALIFIED,
     schemeName: SchemeName::DEMO,
+    userChallengeVerifier: $userChallengeVerifier,  // from the callback URL query parameter
+    sessionSecret: $sessionSecret,                  // from the original session response
+    sessionSecretDigest: $sessionSecretDigest,      // from the callback URL query parameter
 );
 ```
 
@@ -861,7 +856,7 @@ $session = $builder
 
 #### Validating session secret digest from callback
 
-When the Smart-ID app redirects back to your callback URL, validate the `sessionSecretDigest` query parameter:
+`AuthenticationResponseValidator::validate()` checks the `sessionSecretDigest` query parameter for Web2App and App2App authentication responses. To reject a bad callback earlier, before polling the session status, validate it on its own:
 
 ```php
 use Sk\SmartId\Util\CallbackUrlUtil;

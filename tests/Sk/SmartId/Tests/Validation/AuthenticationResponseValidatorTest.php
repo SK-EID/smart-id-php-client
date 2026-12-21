@@ -35,6 +35,8 @@ use GuzzleHttp\Psr7\HttpFactory;
 use phpseclib3\Crypt\PublicKeyLoader;
 use phpseclib3\Crypt\RSA;
 use phpseclib3\Crypt\RSA\PrivateKey as RSAPrivateKey;
+use phpseclib3\File\X509;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Sk\SmartId\Enum\CertificateLevel;
@@ -55,13 +57,23 @@ class AuthenticationResponseValidatorTest extends TestCase
 
     private const TEST_INTERACTIONS_BASE64 = 'aW50ZXJhY3Rpb25z';
 
-    private const TEST_SERVER_RANDOM = 'test-server-random';
+    private const TEST_SERVER_RANDOM = 'dGVzdC1zZXJ2ZXItcmFuZG9tLXZhbHVl';
 
-    private const TEST_USER_CHALLENGE = 'test-user-challenge';
+    private const TEST_USER_CHALLENGE = '9gcJLkmiXTNfGQiJfx3za_EGRddafgmaVab32B1IsZY';
 
-    private const TEST_FLOW_TYPE = 'deviceLink';
+    private const TEST_FLOW_TYPE = 'QR';
 
     private const TEST_INTERACTION_TYPE_USED = 'displayTextAndPIN';
+
+    private const TEST_CALLBACK_URL = 'https://rp.example.com/callback?value=RrKjjT4aggzu27YBddX1bQ';
+
+    private const TEST_USER_CHALLENGE_VERIFIER = 'XtPfaGa8JnGtYrJjboooUf0KfY9sMEHrWFpSQrsUv9c';
+
+    private const TEST_SESSION_SECRET = 'dGVzdC1zZXNzaW9uLXNlY3JldC12YWx1ZQ==';
+
+    private const OTHER_SESSION_SECRET = 'YW5vdGhlci1zZXNzaW9uLXNlY3JldA==';
+
+    private const NON_QUALIFIED_POLICIES = '1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.1';
 
     private static function getTestEndEntityCertsDir(): string
     {
@@ -88,12 +100,36 @@ class AuthenticationResponseValidatorTest extends TestCase
     /**
      * Build a SessionStatus with a real RSA-PSS ACSP_V2 signature using the EE cert's private key.
      */
-    private static function createSignedSessionStatus(string $certBaseName, string $certLevel): SessionStatus
-    {
+    private static function createSignedSessionStatus(
+        string $certBaseName,
+        string $certLevel,
+        string $flowType = self::TEST_FLOW_TYPE,
+        string $userChallenge = self::TEST_USER_CHALLENGE,
+        string $initialCallbackUrl = '',
+    ): SessionStatus {
         $dir = self::getTestEndEntityCertsDir();
-        $eeCertBase64 = self::pemToBase64($dir . DIRECTORY_SEPARATOR . $certBaseName . '.pem.crt');
-        $keyPem = file_get_contents($dir . DIRECTORY_SEPARATOR . $certBaseName . '.key.pem');
 
+        return self::signSessionStatus(
+            self::pemToBase64($dir . DIRECTORY_SEPARATOR . $certBaseName . '.pem.crt'),
+            file_get_contents($dir . DIRECTORY_SEPARATOR . $certBaseName . '.key.pem'),
+            $certLevel,
+            $flowType,
+            $userChallenge,
+            $initialCallbackUrl,
+        );
+    }
+
+    /**
+     * Build a SessionStatus for the given certificate with a real RSA-PSS ACSP_V2 signature made with its private key.
+     */
+    private static function signSessionStatus(
+        string $eeCertBase64,
+        string $keyPem,
+        string $certLevel,
+        string $flowType = self::TEST_FLOW_TYPE,
+        string $userChallenge = self::TEST_USER_CHALLENGE,
+        string $initialCallbackUrl = '',
+    ): SessionStatus {
         $interactionsHash = hash('sha256', self::TEST_INTERACTIONS_BASE64, true);
         $interactionsHashBase64 = base64_encode($interactionsHash);
 
@@ -102,13 +138,13 @@ class AuthenticationResponseValidatorTest extends TestCase
             'ACSP_V2',
             self::TEST_SERVER_RANDOM,
             self::TEST_RP_CHALLENGE,
-            self::TEST_USER_CHALLENGE,
+            $userChallenge,
             base64_encode(self::TEST_RP_NAME),
             base64_encode(''),
             $interactionsHashBase64,
             self::TEST_INTERACTION_TYPE_USED,
-            '',
-            self::TEST_FLOW_TYPE,
+            $initialCallbackUrl,
+            $flowType,
         ]);
 
         $loaded = PublicKeyLoader::load($keyPem);
@@ -128,6 +164,7 @@ class AuthenticationResponseValidatorTest extends TestCase
         $algorithmParams = new SignatureAlgorithmParameters(
             hashAlgorithm: 'SHA-256',
             saltLength: 32,
+            trailerField: '0xbc',
             maskGenAlgorithm: 'id-mgf1',
             maskGenHashAlgorithm: 'SHA-256',
         );
@@ -136,8 +173,8 @@ class AuthenticationResponseValidatorTest extends TestCase
             $signatureBase64,
             'rsassa-pss',
             self::TEST_SERVER_RANDOM,
-            self::TEST_USER_CHALLENGE,
-            self::TEST_FLOW_TYPE,
+            $userChallenge,
+            $flowType,
             parsedAlgorithmParameters: $algorithmParams,
         );
 
@@ -152,6 +189,141 @@ class AuthenticationResponseValidatorTest extends TestCase
             'ACSP_V2',
             interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED,
         );
+    }
+
+    /**
+     * The userChallenge that the Smart-ID app derives from a userChallengeVerifier.
+     */
+    private static function userChallengeFor(string $userChallengeVerifier): string
+    {
+        return rtrim(strtr(base64_encode(hash('sha256', $userChallengeVerifier, true)), '+/', '-_'), '=');
+    }
+
+    /**
+     * The sessionSecretDigest that the Smart-ID app adds to the callback URL for a sessionSecret.
+     */
+    private static function sessionSecretDigestFor(string $sessionSecret): string
+    {
+        return rtrim(strtr(base64_encode(hash('sha256', base64_decode($sessionSecret), true)), '+/', '-_'), '=');
+    }
+
+    /**
+     * Generate a throwaway CA and an end-entity certificate that carries the given policy OIDs,
+     * Extended Key Usage and Key Usage.
+     *
+     * @return array{string, string, string} CA certificate as PEM, end-entity certificate as Base64 DER
+     *                                       and the end-entity private key as PEM
+     */
+    private static function generateEndEntityCertWithPolicies(
+        string $certificatePolicies,
+        string $extendedKeyUsage = 'clientAuth',
+        string $keyUsage = 'digitalSignature, keyEncipherment, dataEncipherment',
+    ): array {
+        $configFile = tempnam(sys_get_temp_dir(), 'ee_cfg_');
+        file_put_contents($configFile, implode("\n", [
+            '[req]',
+            'distinguished_name = req_dn',
+            'prompt = no',
+            '[req_dn]',
+            'CN = Test',
+            '[v3_ca]',
+            'basicConstraints = critical, CA:TRUE',
+            'keyUsage = keyCertSign, cRLSign',
+            '[v3_ee]',
+            'basicConstraints = CA:FALSE',
+            'keyUsage = ' . $keyUsage,
+            'extendedKeyUsage = ' . $extendedKeyUsage,
+            'certificatePolicies = ' . $certificatePolicies,
+            '',
+        ]));
+
+        try {
+            $keyOptions = ['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA];
+
+            $caKey = openssl_pkey_new($keyOptions);
+            $caCsr = openssl_csr_new(['CN' => 'Policy Test CA'], $caKey, ['config' => $configFile]);
+            $caCert = openssl_csr_sign($caCsr, null, $caKey, 1, ['config' => $configFile, 'x509_extensions' => 'v3_ca'], 1);
+
+            $eeKey = openssl_pkey_new($keyOptions);
+            $eeSubject = ['CN' => 'TESTNUMBER,POLICY,PNOEE-30303039914', 'serialNumber' => 'PNOEE-30303039914'];
+            $eeCsr = openssl_csr_new($eeSubject, $eeKey, ['config' => $configFile]);
+            $eeCert = openssl_csr_sign($eeCsr, $caCert, $caKey, 1, ['config' => $configFile, 'x509_extensions' => 'v3_ee'], 2);
+        } finally {
+            unlink($configFile);
+        }
+
+        openssl_x509_export($caCert, $caCertPem);
+        openssl_x509_export($eeCert, $eeCertPem);
+        openssl_pkey_export($eeKey, $eeKeyPem);
+
+        $eeCertBase64 = str_replace(
+            ['-----BEGIN CERTIFICATE-----', '-----END CERTIFICATE-----', "\r", "\n", ' '],
+            '',
+            $eeCertPem,
+        );
+
+        return [$caCertPem, $eeCertBase64, $eeKeyPem];
+    }
+
+    /**
+     * Generate a throwaway CA and a qualified end-entity certificate that is valid between the given dates.
+     * phpseclib issues it, because the OpenSSL extension cannot backdate a certificate.
+     *
+     * @return array{string, string, string} CA certificate as PEM, end-entity certificate as Base64 DER
+     *                                       and the end-entity private key as PEM
+     */
+    private static function generateEndEntityCertWithValidity(string $notBefore, string $notAfter): array
+    {
+        $keyOptions = ['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA];
+        openssl_pkey_export(openssl_pkey_new($keyOptions), $caKeyPem);
+        openssl_pkey_export(openssl_pkey_new($keyOptions), $eeKeyPem);
+
+        $caKey = PublicKeyLoader::load($caKeyPem);
+        $eeKey = PublicKeyLoader::load($eeKeyPem);
+        assert($caKey instanceof RSAPrivateKey && $eeKey instanceof RSAPrivateKey);
+        $caKey = $caKey->withPadding(RSA::SIGNATURE_PKCS1);
+
+        $caSubject = new X509();
+        $caSubject->setDNProp('id-at-commonName', 'Validity Test CA');
+        $caSubject->setPublicKey($caKey->getPublicKey());
+        $caIssuer = new X509();
+        $caIssuer->setPrivateKey($caKey);
+        $caIssuer->setDN($caSubject->getDN());
+        $caBuilder = new X509();
+        $caBuilder->makeCA();
+        $caCertPem = $caBuilder->saveX509($caBuilder->sign($caIssuer, $caSubject));
+
+        $issuer = new X509();
+        $issuer->loadX509($caCertPem);
+        $issuer->setPrivateKey($caKey);
+
+        $subject = new X509();
+        $subject->setDNProp('id-at-commonName', 'TESTNUMBER,VALIDITY,PNOEE-30303039914');
+        $subject->setDNProp('id-at-serialNumber', 'PNOEE-30303039914');
+        $subject->setPublicKey($eeKey->getPublicKey());
+
+        // Sign once for the dates and subject, then add the Smart-ID extensions and sign again
+        $builder = new X509();
+        $builder->setStartDate($notBefore);
+        $builder->setEndDate($notAfter);
+        $builder->setSerialNumber((string) random_int(2, 99999), 10);
+        $builder->loadX509($builder->saveX509($builder->sign($issuer, $subject)));
+        $builder->setExtension('id-ce-basicConstraints', ['cA' => false]);
+        $builder->setExtension('id-ce-keyUsage', ['digitalSignature', 'keyEncipherment', 'dataEncipherment']);
+        $builder->setExtension('id-ce-extKeyUsage', ['id-kp-clientAuth']);
+        $builder->setExtension('id-ce-certificatePolicies', [
+            ['policyIdentifier' => '1.3.6.1.4.1.10015.17.2'],
+            ['policyIdentifier' => '0.4.0.2042.1.2'],
+        ]);
+        $eeCertPem = $builder->saveX509($builder->sign($issuer, $builder));
+
+        $eeCertBase64 = str_replace(
+            ['-----BEGIN CERTIFICATE-----', '-----END CERTIFICATE-----', "\r", "\n", ' '],
+            '',
+            $eeCertPem,
+        );
+
+        return [$caCertPem, $eeCertBase64, $eeKeyPem];
     }
 
     #[Test]
@@ -298,6 +470,61 @@ class AuthenticationResponseValidatorTest extends TestCase
         $validator->validate($status, base64_encode('challenge'), 'DEMO', 'aW50ZXJhY3Rpb25z');
     }
 
+    /**
+     * @return array<string, array{array<string, null>}>
+     */
+    public static function noRequiredLevelProvider(): array
+    {
+        return [
+            'level not passed' => [[]],
+            'level passed as null' => [['requiredCertificateLevel' => null]],
+        ];
+    }
+
+    /**
+     * @param array<string, null> $levelArgument
+     */
+    #[Test]
+    #[DataProvider('noRequiredLevelProvider')]
+    public function validateRequiresQualifiedLevelUnlessAnotherLevelIsPassed(array $levelArgument): void
+    {
+        // A genuine Non-Qualified certificate, honestly reported as ADVANCED.
+        $status = self::createSignedSessionStatus('non_qualified_smartid_ee', 'ADVANCED');
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('Certificate level ADVANCED does not meet required level QUALIFIED');
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            ...$levelArgument,
+        );
+    }
+
+    #[Test]
+    public function validateAcceptsQualifiedCertificateWhenAdvancedLevelIsPassed(): void
+    {
+        $status = self::createSignedSessionStatus('qualified_smartid_ee', 'QUALIFIED');
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $identity = $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
+
+        $this->assertSame('30303039914', $identity->getIdentityCode());
+    }
+
     #[Test]
     public function validateThrowsWhenCertificateLevelDoesNotMeetRequirement(): void
     {
@@ -376,7 +603,13 @@ class AuthenticationResponseValidatorTest extends TestCase
 
         // Test cert has non-qualified Smart-ID policy OID and clientAuth EKU,
         // so policies and purpose checks both pass. validate() should succeed.
-        $identity = $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+        $identity = $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
 
         $this->assertSame('NONQUALIFIED', $identity->getGivenName());
         $this->assertSame('TESTNUMBER', $identity->getSurname());
@@ -427,6 +660,209 @@ class AuthenticationResponseValidatorTest extends TestCase
         $this->expectExceptionMessage('EU QCP policy OID 0.4.0.2042.1.2');
 
         $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+    }
+
+    #[Test]
+    public function validateThrowsWhenReportedQualifiedLevelIsNotBackedByCertificatePolicies(): void
+    {
+        // The session response reports QUALIFIED, but the certificate carries only the
+        // non-qualified Smart-ID policy OID. The reported level is not part of the signed
+        // payload, so it must not satisfy a QUALIFIED requirement on its own.
+        $status = self::createSignedSessionStatus('non_qualified_smartid_ee', 'QUALIFIED');
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage(
+            'Certificate level QUALIFIED in the session response does not match the certificate, '
+            . 'whose policies identify it as ADVANCED',
+        );
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            null,
+            null,
+            CertificateLevel::QUALIFIED,
+        );
+    }
+
+    #[Test]
+    public function validateThrowsForMismatchedReportedLevelWhenNoLevelIsPassed(): void
+    {
+        $status = self::createSignedSessionStatus('non_qualified_smartid_ee', 'QUALIFIED');
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('does not match the certificate');
+
+        $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+    }
+
+    #[Test]
+    public function validateThrowsWhenReportedAdvancedLevelDoesNotMatchQualifiedCertificate(): void
+    {
+        $status = self::createSignedSessionStatus('qualified_smartid_ee', 'ADVANCED');
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage(
+            'Certificate level ADVANCED in the session response does not match the certificate, '
+            . 'whose policies identify it as QUALIFIED',
+        );
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
+    }
+
+    #[Test]
+    public function validateThrowsForUnknownCertificateLevelWhenNoLevelIsPassed(): void
+    {
+        $status = self::createSignedSessionStatus('qualified_smartid_ee', 'UNKNOWN_LEVEL');
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('Unknown certificate level: UNKNOWN_LEVEL');
+
+        $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function lookalikePolicyOidProvider(): array
+    {
+        return [
+            'non-qualified OID with an extra digit' => [
+                '1.3.6.1.4.1.10015.17.10',
+                'ADVANCED',
+                'Smart-ID scheme Certificate Policy OIDs',
+            ],
+            'qualified OID with an extra arc' => [
+                '1.3.6.1.4.1.10015.17.2.1, 0.4.0.2042.1.2',
+                'QUALIFIED',
+                'Smart-ID scheme Certificate Policy OIDs',
+            ],
+            'EU QCP OID with an extra digit' => [
+                '1.3.6.1.4.1.10015.17.2, 0.4.0.2042.1.20',
+                'QUALIFIED',
+                'EU QCP policy OID 0.4.0.2042.1.2',
+            ],
+            'EU NCP OID with an extra digit' => [
+                '1.3.6.1.4.1.10015.17.1, 0.4.0.2042.1.10',
+                'ADVANCED',
+                'EU NCP policy OID 0.4.0.2042.1.1',
+            ],
+            'non-qualified certificate without the EU NCP OID' => [
+                '1.3.6.1.4.1.10015.17.1',
+                'ADVANCED',
+                'EU NCP policy OID 0.4.0.2042.1.1',
+            ],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('lookalikePolicyOidProvider')]
+    public function validateThrowsForPolicyOidThatOnlyStartsWithSmartIdOid(
+        string $certificatePolicies,
+        string $certLevel,
+        string $expectedMessage,
+    ): void {
+        // Policy OIDs must match exactly. The policy check runs before signature
+        // verification, so the signature value does not matter here.
+        [$caCertPem, $eeCertBase64] = self::generateEndEntityCertWithPolicies($certificatePolicies);
+
+        $status = new SessionStatus(
+            'COMPLETE',
+            new SessionResult('OK', 'DOC123'),
+            new SessionCertificate($eeCertBase64, $certLevel),
+            new SessionSignature(base64_encode('sig'), 'rsassa-pss'),
+            'ACSP_V2',
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([$caCertPem]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage($expectedMessage);
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
+    }
+
+    #[Test]
+    public function validatePassesForCertificateWithinItsValidityPeriod(): void
+    {
+        // Control for the two tests below: the generated certificate is otherwise acceptable.
+        [$caCertPem, $eeCertBase64, $eeKeyPem] = self::generateEndEntityCertWithValidity('-1 day', '+30 days');
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([$caCertPem]);
+
+        $identity = $validator->validate(
+            self::signSessionStatus($eeCertBase64, $eeKeyPem, 'QUALIFIED'),
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+        );
+
+        $this->assertSame('30303039914', $identity->getIdentityCode());
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function certificateOutsideValidityPeriodProvider(): array
+    {
+        return [
+            'expired a year ago' => ['-2 years', '-1 year', 'Certificate has expired'],
+            'expired a minute ago' => ['-1 year', '-1 minute', 'Certificate has expired'],
+            'valid from next year' => ['+1 year', '+2 years', 'Certificate is not yet valid'],
+            'valid from a minute from now' => ['+1 minute', '+1 year', 'Certificate is not yet valid'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('certificateOutsideValidityPeriodProvider')]
+    public function validateThrowsForCertificateOutsideItsValidityPeriod(
+        string $notBefore,
+        string $notAfter,
+        string $expectedMessage,
+    ): void {
+        // Issued by the trusted CA and correctly signed: the validity period is the only defect.
+        [$caCertPem, $eeCertBase64, $eeKeyPem] = self::generateEndEntityCertWithValidity($notBefore, $notAfter);
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([$caCertPem]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage($expectedMessage);
+
+        $validator->validate(
+            self::signSessionStatus($eeCertBase64, $eeKeyPem, 'QUALIFIED'),
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+        );
     }
 
     #[Test]
@@ -533,6 +969,318 @@ class AuthenticationResponseValidatorTest extends TestCase
         $validator->verifyUserChallenge('verifier', 'wrong-challenge-value');
     }
 
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function sameDeviceFlowTypeProvider(): array
+    {
+        return [
+            'Web2App' => ['Web2App'],
+            'App2App' => ['App2App'],
+            'lowercase web2app' => ['web2app'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('sameDeviceFlowTypeProvider')]
+    public function validatePassesForSameDeviceFlowWithMatchingCallbackValues(string $flowType): void
+    {
+        $status = self::createSignedSessionStatus(
+            'qualified_smartid_ee',
+            'QUALIFIED',
+            $flowType,
+            self::userChallengeFor(self::TEST_USER_CHALLENGE_VERIFIER),
+            self::TEST_CALLBACK_URL,
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $identity = $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            self::TEST_CALLBACK_URL,
+            userChallengeVerifier: self::TEST_USER_CHALLENGE_VERIFIER,
+            sessionSecret: self::TEST_SESSION_SECRET,
+            sessionSecretDigest: self::sessionSecretDigestFor(self::TEST_SESSION_SECRET),
+        );
+
+        $this->assertSame('30303039914', $identity->getIdentityCode());
+    }
+
+    #[Test]
+    #[DataProvider('sameDeviceFlowTypeProvider')]
+    public function validateThrowsForSameDeviceFlowWithoutUserChallengeVerifier(string $flowType): void
+    {
+        // The response is genuine and correctly signed, but the caller cannot show the
+        // userChallengeVerifier that the Smart-ID app delivers through the callback URL.
+        $status = self::createSignedSessionStatus(
+            'qualified_smartid_ee',
+            'QUALIFIED',
+            $flowType,
+            self::userChallengeFor(self::TEST_USER_CHALLENGE_VERIFIER),
+            self::TEST_CALLBACK_URL,
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('userChallengeVerifier from the callback URL is required');
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            self::TEST_CALLBACK_URL,
+            sessionSecret: self::TEST_SESSION_SECRET,
+            sessionSecretDigest: self::sessionSecretDigestFor(self::TEST_SESSION_SECRET),
+        );
+    }
+
+    #[Test]
+    public function validateThrowsForSameDeviceFlowWithEmptyUserChallengeVerifier(): void
+    {
+        $status = self::createSignedSessionStatus(
+            'qualified_smartid_ee',
+            'QUALIFIED',
+            'Web2App',
+            self::userChallengeFor(self::TEST_USER_CHALLENGE_VERIFIER),
+            self::TEST_CALLBACK_URL,
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('userChallengeVerifier from the callback URL is required');
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            self::TEST_CALLBACK_URL,
+            userChallengeVerifier: '',
+            sessionSecret: self::TEST_SESSION_SECRET,
+            sessionSecretDigest: self::sessionSecretDigestFor(self::TEST_SESSION_SECRET),
+        );
+    }
+
+    #[Test]
+    public function validateThrowsForSameDeviceFlowWithWrongUserChallengeVerifier(): void
+    {
+        $status = self::createSignedSessionStatus(
+            'qualified_smartid_ee',
+            'QUALIFIED',
+            'Web2App',
+            self::userChallengeFor(self::TEST_USER_CHALLENGE_VERIFIER),
+            self::TEST_CALLBACK_URL,
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('does not match SHA-256 of userChallengeVerifier');
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            self::TEST_CALLBACK_URL,
+            userChallengeVerifier: 'a-verifier-from-some-other-session',
+            sessionSecret: self::TEST_SESSION_SECRET,
+            sessionSecretDigest: self::sessionSecretDigestFor(self::TEST_SESSION_SECRET),
+        );
+    }
+
+    #[Test]
+    #[DataProvider('sameDeviceFlowTypeProvider')]
+    public function validateThrowsForSameDeviceFlowWithoutSessionSecretValues(string $flowType): void
+    {
+        // The caller shows the userChallengeVerifier but skips the sessionSecretDigest check.
+        $status = self::createSignedSessionStatus(
+            'qualified_smartid_ee',
+            'QUALIFIED',
+            $flowType,
+            self::userChallengeFor(self::TEST_USER_CHALLENGE_VERIFIER),
+            self::TEST_CALLBACK_URL,
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage(
+            'sessionSecret from the session response and sessionSecretDigest from the callback URL are required',
+        );
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            self::TEST_CALLBACK_URL,
+            userChallengeVerifier: self::TEST_USER_CHALLENGE_VERIFIER,
+        );
+    }
+
+    #[Test]
+    #[DataProvider('sameDeviceFlowTypeProvider')]
+    public function validateThrowsForSameDeviceFlowWithoutAnyCallbackValues(string $flowType): void
+    {
+        // validate() called the way it was before the callback values became part of it.
+        $status = self::createSignedSessionStatus(
+            'qualified_smartid_ee',
+            'QUALIFIED',
+            $flowType,
+            self::userChallengeFor(self::TEST_USER_CHALLENGE_VERIFIER),
+            self::TEST_CALLBACK_URL,
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('are required to validate a ' . strtolower($flowType) . ' flow response');
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            self::TEST_CALLBACK_URL,
+        );
+    }
+
+    /**
+     * @return array<string, array{?string, ?string}>
+     */
+    public static function incompleteSessionSecretValuesProvider(): array
+    {
+        return [
+            'sessionSecret only' => [self::TEST_SESSION_SECRET, null],
+            'sessionSecretDigest only' => [null, self::sessionSecretDigestFor(self::TEST_SESSION_SECRET)],
+            'empty sessionSecret' => ['', self::sessionSecretDigestFor(self::TEST_SESSION_SECRET)],
+            'empty sessionSecretDigest' => [self::TEST_SESSION_SECRET, ''],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('incompleteSessionSecretValuesProvider')]
+    public function validateThrowsForSameDeviceFlowWithIncompleteSessionSecretValues(
+        ?string $sessionSecret,
+        ?string $sessionSecretDigest,
+    ): void {
+        $status = self::createSignedSessionStatus(
+            'qualified_smartid_ee',
+            'QUALIFIED',
+            'Web2App',
+            self::userChallengeFor(self::TEST_USER_CHALLENGE_VERIFIER),
+            self::TEST_CALLBACK_URL,
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage(
+            'sessionSecret from the session response and sessionSecretDigest from the callback URL are required',
+        );
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            self::TEST_CALLBACK_URL,
+            userChallengeVerifier: self::TEST_USER_CHALLENGE_VERIFIER,
+            sessionSecret: $sessionSecret,
+            sessionSecretDigest: $sessionSecretDigest,
+        );
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function mismatchedSessionSecretValuesProvider(): array
+    {
+        return [
+            'digest of another session' => [
+                self::TEST_SESSION_SECRET,
+                self::sessionSecretDigestFor(self::OTHER_SESSION_SECRET),
+            ],
+            'secret of another session' => [
+                self::OTHER_SESSION_SECRET,
+                self::sessionSecretDigestFor(self::TEST_SESSION_SECRET),
+            ],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('mismatchedSessionSecretValuesProvider')]
+    public function validateThrowsForSameDeviceFlowWithMismatchedSessionSecretDigest(
+        string $sessionSecret,
+        string $sessionSecretDigest,
+    ): void {
+        // The response is genuine and the userChallengeVerifier matches, but the callback
+        // does not belong to the session that the caller started.
+        $status = self::createSignedSessionStatus(
+            'qualified_smartid_ee',
+            'QUALIFIED',
+            'Web2App',
+            self::userChallengeFor(self::TEST_USER_CHALLENGE_VERIFIER),
+            self::TEST_CALLBACK_URL,
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('sessionSecretDigest from callback URL does not match SHA-256 of sessionSecret');
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            self::TEST_CALLBACK_URL,
+            userChallengeVerifier: self::TEST_USER_CHALLENGE_VERIFIER,
+            sessionSecret: $sessionSecret,
+            sessionSecretDigest: $sessionSecretDigest,
+        );
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function flowTypeWithoutCallbackProvider(): array
+    {
+        return [
+            'QR' => ['QR'],
+            'Notification' => ['Notification'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('flowTypeWithoutCallbackProvider')]
+    public function validateDoesNotRequireCallbackValuesForFlowWithoutCallback(string $flowType): void
+    {
+        $status = self::createSignedSessionStatus('qualified_smartid_ee', 'QUALIFIED', $flowType);
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $identity = $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+
+        $this->assertSame('30303039914', $identity->getIdentityCode());
+    }
+
     #[Test]
     public function validateThrowsForWrongSignatureAlgorithm(): void
     {
@@ -629,7 +1377,7 @@ class AuthenticationResponseValidatorTest extends TestCase
 
         $result = new SessionResult('OK', 'DOC123');
         $cert = new SessionCertificate($eeCertBase64, 'QUALIFIED');
-        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', 'serverRandom', 'userChallenge', 'deviceLink');
+        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', self::TEST_SERVER_RANDOM, self::TEST_USER_CHALLENGE, self::TEST_FLOW_TYPE);
         // interactionTypeUsed is null
         $status = new SessionStatus('COMPLETE', $result, $cert, $signature, 'ACSP_V2');
 
@@ -652,7 +1400,7 @@ class AuthenticationResponseValidatorTest extends TestCase
         $result = new SessionResult('OK', 'DOC123');
         $cert = new SessionCertificate($eeCertBase64, 'QUALIFIED');
         // No parsedAlgorithmParameters
-        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', 'serverRandom', 'userChallenge', 'deviceLink');
+        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', self::TEST_SERVER_RANDOM, self::TEST_USER_CHALLENGE, self::TEST_FLOW_TYPE);
         $status = new SessionStatus('COMPLETE', $result, $cert, $signature, 'ACSP_V2', interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED);
 
         $validator = new AuthenticationResponseValidator();
@@ -674,7 +1422,7 @@ class AuthenticationResponseValidatorTest extends TestCase
         $result = new SessionResult('OK', 'DOC123');
         $cert = new SessionCertificate($eeCertBase64, 'QUALIFIED');
         $algorithmParams = new SignatureAlgorithmParameters(hashAlgorithm: 'UNSUPPORTED-HASH');
-        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', 'serverRandom', 'userChallenge', 'deviceLink', parsedAlgorithmParameters: $algorithmParams);
+        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', self::TEST_SERVER_RANDOM, self::TEST_USER_CHALLENGE, self::TEST_FLOW_TYPE, parsedAlgorithmParameters: $algorithmParams);
         $status = new SessionStatus('COMPLETE', $result, $cert, $signature, 'ACSP_V2', interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED);
 
         $validator = new AuthenticationResponseValidator();
@@ -696,7 +1444,7 @@ class AuthenticationResponseValidatorTest extends TestCase
         $result = new SessionResult('OK', 'DOC123');
         $cert = new SessionCertificate($eeCertBase64, 'QUALIFIED');
         $algorithmParams = new SignatureAlgorithmParameters(hashAlgorithm: 'SHA-256');
-        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', 'serverRandom', 'userChallenge', 'deviceLink', parsedAlgorithmParameters: $algorithmParams);
+        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', self::TEST_SERVER_RANDOM, self::TEST_USER_CHALLENGE, self::TEST_FLOW_TYPE, parsedAlgorithmParameters: $algorithmParams);
         $status = new SessionStatus('COMPLETE', $result, $cert, $signature, 'ACSP_V2', interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED);
 
         $validator = new AuthenticationResponseValidator();
@@ -719,7 +1467,7 @@ class AuthenticationResponseValidatorTest extends TestCase
         $cert = new SessionCertificate($eeCertBase64, 'QUALIFIED');
         // SHA-256 expects saltLength=32, provide 64
         $algorithmParams = new SignatureAlgorithmParameters(hashAlgorithm: 'SHA-256', saltLength: 64);
-        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', 'serverRandom', 'userChallenge', 'deviceLink', parsedAlgorithmParameters: $algorithmParams);
+        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', self::TEST_SERVER_RANDOM, self::TEST_USER_CHALLENGE, self::TEST_FLOW_TYPE, parsedAlgorithmParameters: $algorithmParams);
         $status = new SessionStatus('COMPLETE', $result, $cert, $signature, 'ACSP_V2', interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED);
 
         $validator = new AuthenticationResponseValidator();
@@ -741,7 +1489,7 @@ class AuthenticationResponseValidatorTest extends TestCase
         $result = new SessionResult('OK', 'DOC123');
         $cert = new SessionCertificate($eeCertBase64, 'QUALIFIED');
         $algorithmParams = new SignatureAlgorithmParameters(hashAlgorithm: 'SHA-256', saltLength: 32, maskGenAlgorithm: 'unsupported-mgf');
-        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', 'serverRandom', 'userChallenge', 'deviceLink', parsedAlgorithmParameters: $algorithmParams);
+        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', self::TEST_SERVER_RANDOM, self::TEST_USER_CHALLENGE, self::TEST_FLOW_TYPE, parsedAlgorithmParameters: $algorithmParams);
         $status = new SessionStatus('COMPLETE', $result, $cert, $signature, 'ACSP_V2', interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED);
 
         $validator = new AuthenticationResponseValidator();
@@ -763,7 +1511,7 @@ class AuthenticationResponseValidatorTest extends TestCase
         $result = new SessionResult('OK', 'DOC123');
         $cert = new SessionCertificate($eeCertBase64, 'QUALIFIED');
         $algorithmParams = new SignatureAlgorithmParameters(hashAlgorithm: 'SHA-256', saltLength: 32, maskGenAlgorithm: 'id-mgf1', maskGenHashAlgorithm: 'UNSUPPORTED');
-        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', 'serverRandom', 'userChallenge', 'deviceLink', parsedAlgorithmParameters: $algorithmParams);
+        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', self::TEST_SERVER_RANDOM, self::TEST_USER_CHALLENGE, self::TEST_FLOW_TYPE, parsedAlgorithmParameters: $algorithmParams);
         $status = new SessionStatus('COMPLETE', $result, $cert, $signature, 'ACSP_V2', interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED);
 
         $validator = new AuthenticationResponseValidator();
@@ -786,7 +1534,7 @@ class AuthenticationResponseValidatorTest extends TestCase
         $cert = new SessionCertificate($eeCertBase64, 'QUALIFIED');
         // hashAlgorithm=SHA-256, but maskGenHashAlgorithm=SHA-512 => mismatch
         $algorithmParams = new SignatureAlgorithmParameters(hashAlgorithm: 'SHA-256', saltLength: 32, maskGenAlgorithm: 'id-mgf1', maskGenHashAlgorithm: 'SHA-512');
-        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', 'serverRandom', 'userChallenge', 'deviceLink', parsedAlgorithmParameters: $algorithmParams);
+        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', self::TEST_SERVER_RANDOM, self::TEST_USER_CHALLENGE, self::TEST_FLOW_TYPE, parsedAlgorithmParameters: $algorithmParams);
         $status = new SessionStatus('COMPLETE', $result, $cert, $signature, 'ACSP_V2', interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED);
 
         $validator = new AuthenticationResponseValidator();
@@ -808,7 +1556,7 @@ class AuthenticationResponseValidatorTest extends TestCase
         $result = new SessionResult('OK', 'DOC123');
         $cert = new SessionCertificate($eeCertBase64, 'QUALIFIED');
         $algorithmParams = new SignatureAlgorithmParameters(hashAlgorithm: 'SHA-256', saltLength: 32, maskGenAlgorithm: 'id-mgf1', maskGenHashAlgorithm: 'SHA-256', trailerField: '0xFF');
-        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', 'serverRandom', 'userChallenge', 'deviceLink', parsedAlgorithmParameters: $algorithmParams);
+        $signature = new SessionSignature(base64_encode('sig'), 'rsassa-pss', self::TEST_SERVER_RANDOM, self::TEST_USER_CHALLENGE, self::TEST_FLOW_TYPE, parsedAlgorithmParameters: $algorithmParams);
         $status = new SessionStatus('COMPLETE', $result, $cert, $signature, 'ACSP_V2', interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED);
 
         $validator = new AuthenticationResponseValidator();
@@ -829,7 +1577,7 @@ class AuthenticationResponseValidatorTest extends TestCase
 
         $result = new SessionResult('OK', 'DOC123');
         $cert = new SessionCertificate($eeCertBase64, 'QUALIFIED');
-        $algorithmParams = new SignatureAlgorithmParameters(hashAlgorithm: 'SHA-256', saltLength: 32, maskGenAlgorithm: 'id-mgf1', maskGenHashAlgorithm: 'SHA-256');
+        $algorithmParams = new SignatureAlgorithmParameters(hashAlgorithm: 'SHA-256', saltLength: 32, maskGenAlgorithm: 'id-mgf1', maskGenHashAlgorithm: 'SHA-256', trailerField: '0xbc');
         // Wrong signature value (random bytes)
         $signature = new SessionSignature(base64_encode(random_bytes(256)), 'rsassa-pss', self::TEST_SERVER_RANDOM, self::TEST_USER_CHALLENGE, self::TEST_FLOW_TYPE, parsedAlgorithmParameters: $algorithmParams);
         $status = new SessionStatus('COMPLETE', $result, $cert, $signature, 'ACSP_V2', interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED);
@@ -870,6 +1618,274 @@ class AuthenticationResponseValidatorTest extends TestCase
         $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
     }
 
+    /**
+     * Build a completed session for the qualified test certificate with the given signature fields.
+     * These fields are checked before the signature value is verified, so the value does not matter.
+     */
+    private static function createSessionStatusWithSignatureFields(
+        ?string $serverRandom = self::TEST_SERVER_RANDOM,
+        ?string $userChallenge = self::TEST_USER_CHALLENGE,
+        ?string $flowType = self::TEST_FLOW_TYPE,
+        ?SignatureAlgorithmParameters $algorithmParams = null,
+        ?string $documentNumber = 'DOC123',
+    ): SessionStatus {
+        $certBase64 = self::pemToBase64(
+            self::getTestEndEntityCertsDir() . DIRECTORY_SEPARATOR . 'qualified_smartid_ee.pem.crt',
+        );
+
+        return new SessionStatus(
+            'COMPLETE',
+            new SessionResult('OK', $documentNumber),
+            new SessionCertificate($certBase64, 'QUALIFIED'),
+            new SessionSignature(
+                base64_encode('sig'),
+                'rsassa-pss',
+                $serverRandom,
+                $userChallenge,
+                $flowType,
+                parsedAlgorithmParameters: $algorithmParams,
+            ),
+            'ACSP_V2',
+            interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED,
+        );
+    }
+
+    private function expectValidationFailure(SessionStatus $status, string $expectedMessage): void
+    {
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage($expectedMessage);
+
+        $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+    }
+
+    /**
+     * @return array<string, array{?string}>
+     */
+    public static function missingDocumentNumberProvider(): array
+    {
+        return [
+            'no document number' => [null],
+            'empty document number' => [''],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('missingDocumentNumberProvider')]
+    public function validateThrowsForMissingDocumentNumber(?string $documentNumber): void
+    {
+        $this->expectValidationFailure(
+            self::createSessionStatusWithSignatureFields(documentNumber: $documentNumber),
+            'Document number is missing from session response',
+        );
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function malformedServerRandomProvider(): array
+    {
+        return [
+            'shorter than 24 characters' => ['c2hvcnQ=', 'serverRandom must be at least 24 characters long'],
+            'not Base64' => ['not-base64-server-random-value!', 'serverRandom is not Base64-encoded'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('malformedServerRandomProvider')]
+    public function validateThrowsForMalformedServerRandom(string $serverRandom, string $expectedMessage): void
+    {
+        $this->expectValidationFailure(
+            self::createSessionStatusWithSignatureFields(serverRandom: $serverRandom),
+            $expectedMessage,
+        );
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function malformedUserChallengeProvider(): array
+    {
+        return [
+            'shorter than a SHA-256 digest' => ['dG9vLXNob3J0'],
+            'padded Base64 instead of Base64URL' => ['9gcJLkmiXTNfGQiJfx3za/EGRddafgmaVab32B1IsZY='],
+            'character outside Base64URL' => ['9gcJLkmiXTNfGQiJfx3za+EGRddafgmaVab32B1IsZY'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('malformedUserChallengeProvider')]
+    public function validateThrowsForMalformedUserChallenge(string $userChallenge): void
+    {
+        $this->expectValidationFailure(
+            self::createSessionStatusWithSignatureFields(userChallenge: $userChallenge),
+            'userChallenge is not a Base64URL-encoded SHA-256 digest',
+        );
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unsupportedFlowTypeProvider(): array
+    {
+        return [
+            'unknown flow' => ['deviceLink'],
+            'flow that only resembles a supported one' => ['Web2AppV2'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('unsupportedFlowTypeProvider')]
+    public function validateThrowsForUnsupportedFlowType(string $flowType): void
+    {
+        // An unknown flow must not pass as a flow that needs no callback values.
+        $this->expectValidationFailure(
+            self::createSessionStatusWithSignatureFields(flowType: $flowType),
+            'Unsupported flowType: ' . $flowType,
+        );
+    }
+
+    /**
+     * @return array<string, array{SignatureAlgorithmParameters, string}>
+     */
+    public static function incompleteAlgorithmParametersProvider(): array
+    {
+        return [
+            'no maskGenAlgorithm' => [
+                new SignatureAlgorithmParameters(hashAlgorithm: 'SHA-256', saltLength: 32, trailerField: '0xbc'),
+                'signatureAlgorithmParameters.maskGenAlgorithm is missing',
+            ],
+            'no maskGenAlgorithm hash' => [
+                new SignatureAlgorithmParameters(
+                    hashAlgorithm: 'SHA-256',
+                    saltLength: 32,
+                    trailerField: '0xbc',
+                    maskGenAlgorithm: 'id-mgf1',
+                ),
+                'signatureAlgorithmParameters.maskGenAlgorithm.parameters.hashAlgorithm is missing',
+            ],
+            'no trailerField' => [
+                new SignatureAlgorithmParameters(
+                    hashAlgorithm: 'SHA-256',
+                    saltLength: 32,
+                    maskGenAlgorithm: 'id-mgf1',
+                    maskGenHashAlgorithm: 'SHA-256',
+                ),
+                'signatureAlgorithmParameters.trailerField is missing',
+            ],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('incompleteAlgorithmParametersProvider')]
+    public function validateThrowsForIncompleteAlgorithmParameters(
+        SignatureAlgorithmParameters $algorithmParams,
+        string $expectedMessage,
+    ): void {
+        $this->expectValidationFailure(
+            self::createSessionStatusWithSignatureFields(algorithmParams: $algorithmParams),
+            $expectedMessage,
+        );
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function rejectedKeyUsageProvider(): array
+    {
+        $clientAuthMessage = 'must also have keyEncipherment and dataEncipherment key usage';
+
+        return [
+            'clientAuth with digitalSignature only' => ['clientAuth', 'digitalSignature', $clientAuthMessage],
+            'clientAuth without dataEncipherment' => ['clientAuth', 'digitalSignature, keyEncipherment', $clientAuthMessage],
+            'clientAuth without keyEncipherment' => ['clientAuth', 'digitalSignature, dataEncipherment', $clientAuthMessage],
+            'Smart-ID authentication without digitalSignature' => [
+                '1.3.6.1.4.1.62306.5.7.0',
+                'keyEncipherment, dataEncipherment',
+                'Certificate key usage does not include digitalSignature',
+            ],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('rejectedKeyUsageProvider')]
+    public function validateThrowsForKeyUsageThatDoesNotFitTheCertificateProfile(
+        string $extendedKeyUsage,
+        string $keyUsage,
+        string $expectedMessage,
+    ): void {
+        [$caCertPem, $eeCertBase64] = self::generateEndEntityCertWithPolicies(
+            self::NON_QUALIFIED_POLICIES,
+            $extendedKeyUsage,
+            $keyUsage,
+        );
+
+        $status = new SessionStatus(
+            'COMPLETE',
+            new SessionResult('OK', 'DOC123'),
+            new SessionCertificate($eeCertBase64, 'ADVANCED'),
+            new SessionSignature(base64_encode('sig'), 'rsassa-pss'),
+            'ACSP_V2',
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([$caCertPem]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage($expectedMessage);
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function acceptedKeyUsageProvider(): array
+    {
+        return [
+            'Smart-ID authentication with digitalSignature only' => ['1.3.6.1.4.1.62306.5.7.0', 'digitalSignature'],
+            'both usages with digitalSignature only' => ['clientAuth, 1.3.6.1.4.1.62306.5.7.0', 'digitalSignature'],
+            'clientAuth with all three key usages' => [
+                'clientAuth',
+                'digitalSignature, keyEncipherment, dataEncipherment',
+            ],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('acceptedKeyUsageProvider')]
+    public function validatePassesForKeyUsageThatFitsTheCertificateProfile(string $extendedKeyUsage, string $keyUsage): void
+    {
+        [$caCertPem, $eeCertBase64, $eeKeyPem] = self::generateEndEntityCertWithPolicies(
+            self::NON_QUALIFIED_POLICIES,
+            $extendedKeyUsage,
+            $keyUsage,
+        );
+
+        $status = self::signSessionStatus($eeCertBase64, $eeKeyPem, 'ADVANCED');
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([$caCertPem]);
+
+        $identity = $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
+
+        $this->assertSame('30303039914', $identity->getIdentityCode());
+    }
+
     #[Test]
     public function validateThrowsForMissingDigitalSignatureKeyUsage(): void
     {
@@ -882,7 +1898,13 @@ class AuthenticationResponseValidatorTest extends TestCase
         $this->expectException(ValidationException::class);
         $this->expectExceptionMessage('digitalSignature');
 
-        $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
     }
 
     #[Test]
@@ -897,7 +1919,97 @@ class AuthenticationResponseValidatorTest extends TestCase
         $this->expectException(ValidationException::class);
         $this->expectExceptionMessage('clientAuth Extended Key Usage');
 
-        $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function lookalikeExtendedKeyUsageProvider(): array
+    {
+        return [
+            'Smart-ID authentication OID with an extra arc' => ['1.3.6.1.4.1.62306.5.7.0.1'],
+            'clientAuth OID with an extra arc' => ['1.3.6.1.5.5.7.3.2.1'],
+            'OID that ends with the clientAuth OID' => ['2.1.3.6.1.5.5.7.3.2'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('lookalikeExtendedKeyUsageProvider')]
+    public function validateThrowsForExtendedKeyUsageThatOnlyResemblesAnAcceptedOne(string $extendedKeyUsage): void
+    {
+        // Extended Key Usage OIDs must match exactly. The purpose check runs before
+        // signature verification, so the signature value does not matter here.
+        [$caCertPem, $eeCertBase64] = self::generateEndEntityCertWithPolicies(
+            self::NON_QUALIFIED_POLICIES,
+            $extendedKeyUsage,
+        );
+
+        $status = new SessionStatus(
+            'COMPLETE',
+            new SessionResult('OK', 'DOC123'),
+            new SessionCertificate($eeCertBase64, 'ADVANCED'),
+            new SessionSignature(base64_encode('sig'), 'rsassa-pss'),
+            'ACSP_V2',
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([$caCertPem]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('Smart-ID authentication or clientAuth Extended Key Usage');
+
+        $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function acceptedExtendedKeyUsageProvider(): array
+    {
+        return [
+            'Smart-ID authentication OID' => ['1.3.6.1.4.1.62306.5.7.0'],
+            'clientAuth' => ['clientAuth'],
+            'Smart-ID authentication OID among other usages' => ['emailProtection, 1.3.6.1.4.1.62306.5.7.0'],
+            'clientAuth among other usages' => ['emailProtection, clientAuth, 1.3.6.1.4.1.62306.5.7.0.1'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('acceptedExtendedKeyUsageProvider')]
+    public function validatePassesForAcceptedExtendedKeyUsage(string $extendedKeyUsage): void
+    {
+        [$caCertPem, $eeCertBase64, $eeKeyPem] = self::generateEndEntityCertWithPolicies(
+            self::NON_QUALIFIED_POLICIES,
+            $extendedKeyUsage,
+        );
+
+        $status = self::signSessionStatus($eeCertBase64, $eeKeyPem, 'ADVANCED');
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([$caCertPem]);
+
+        $identity = $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
+
+        $this->assertSame('30303039914', $identity->getIdentityCode());
     }
 
     #[Test]
@@ -957,7 +2069,7 @@ class AuthenticationResponseValidatorTest extends TestCase
         $rsaKey = $loaded->withHash('sha256')->withMGFHash('sha256')->withPadding(RSA::SIGNATURE_PSS)->withSaltLength(32);
         $signatureBytes = $rsaKey->sign($acspV2Payload);
 
-        $algorithmParams = new SignatureAlgorithmParameters(hashAlgorithm: 'SHA-256', saltLength: 32, maskGenAlgorithm: 'id-mgf1', maskGenHashAlgorithm: 'SHA-256');
+        $algorithmParams = new SignatureAlgorithmParameters(hashAlgorithm: 'SHA-256', saltLength: 32, maskGenAlgorithm: 'id-mgf1', maskGenHashAlgorithm: 'SHA-256', trailerField: '0xbc');
         $signature = new SessionSignature(base64_encode($signatureBytes), 'rsassa-pss', self::TEST_SERVER_RANDOM, self::TEST_USER_CHALLENGE, self::TEST_FLOW_TYPE, parsedAlgorithmParameters: $algorithmParams);
         $result = new SessionResult('OK', 'DOC123');
         $cert = new SessionCertificate($eeCertBase64, 'QUALIFIED');
@@ -1013,7 +2125,13 @@ class AuthenticationResponseValidatorTest extends TestCase
         $validator = new AuthenticationResponseValidator();
         $validator->setTrustedCaCertificates([$caCertPem]);
 
-        $identity = $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+        $identity = $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
 
         $this->assertSame('NONPNO', $identity->getGivenName());
         $this->assertSame('TESTNUMBER', $identity->getSurname());
@@ -1030,7 +2148,13 @@ class AuthenticationResponseValidatorTest extends TestCase
         $validator = new AuthenticationResponseValidator();
         $validator->setTrustedCaCertificates([$caCertPem]);
 
-        $identity = $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+        $identity = $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
 
         $this->assertSame('PLAINSERIAL', $identity->getGivenName());
         $this->assertSame('TESTNUMBER', $identity->getSurname());
@@ -1058,7 +2182,13 @@ class AuthenticationResponseValidatorTest extends TestCase
         $validator = new AuthenticationResponseValidator(ocspChecker: $ocspChecker);
         $validator->setTrustedCaCertificates([$caCertPem]);
 
-        $identity = $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+        $identity = $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
 
         $this->assertSame('OCSPUSER', $identity->getGivenName());
     }
@@ -1102,12 +2232,18 @@ class AuthenticationResponseValidatorTest extends TestCase
     #[Test]
     public function validatePassesForCertWithoutBasicConstraints(): void
     {
-        $status = self::createSignedSessionStatus('no_basic_constraints_ee', 'QUALIFIED');
+        $status = self::createSignedSessionStatus('no_basic_constraints_ee', 'ADVANCED');
 
         $validator = new AuthenticationResponseValidator();
         $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
 
-        $identity = $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+        $identity = $validator->validate(
+            $status,
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
 
         $this->assertSame('30303039918', $identity->getIdentityCode());
     }
@@ -1126,6 +2262,7 @@ class AuthenticationResponseValidatorTest extends TestCase
             self::TEST_RP_CHALLENGE,
             self::TEST_RP_NAME,
             self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
         );
 
         $this->assertSame('DOBUSER', $identity->getGivenName());
@@ -1152,6 +2289,7 @@ class AuthenticationResponseValidatorTest extends TestCase
             self::TEST_RP_CHALLENGE,
             self::TEST_RP_NAME,
             self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
         );
 
         $this->assertSame('LVDOBUSER', $identity->getGivenName());

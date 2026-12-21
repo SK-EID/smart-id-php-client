@@ -2,6 +2,25 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [3.1.0] - 2026-12-22
+
+### Security
+- `AuthenticationResponseValidator::validate()` now rejects a session response whose `cert.certificateLevel` is not confirmed by the policy OIDs of the certificate. The reported level is not covered by the ACSP_V2 signature, and before this change a non-qualified certificate reported as `QUALIFIED` satisfied `requiredCertificateLevel: CertificateLevel::QUALIFIED`.
+- `AuthenticationResponseValidator::validate()` now checks the callback of Web2App and App2App responses itself. It requires the `sessionSecret` together with the `sessionSecretDigest` and `userChallengeVerifier` from the callback URL, and checks the digest against the session secret and the verifier against `signature.userChallenge`. Before this change these were separate `verifySessionSecret()` and `verifyUserChallenge()` calls that an integration could leave out.
+- Certificate policy OIDs and Extended Key Usage OIDs are now compared exactly instead of by substring.
+
+Both validation gaps were reported in [#59](https://github.com/SK-EID/smart-id-php-client/pull/59).
+
+### Changed
+- `AuthenticationResponseValidator::validate()` has new optional `userChallengeVerifier`, `sessionSecret` and `sessionSecretDigest` parameters. **Web2App and App2App integrations must pass all three**, otherwise `validate()` throws a `ValidationException`. QR and notification flows are not affected.
+- `AuthenticationResponseValidator::validate()` now requires a `QUALIFIED` certificate when `requiredCertificateLevel` is not given or is `null`, the same level the Smart-ID API uses when a request names none. **Integrations that accept Non-Qualified certificates must pass `requiredCertificateLevel: CertificateLevel::ADVANCED`.**
+- `AuthenticationResponseValidator::validate()` throws a `ValidationException` for an unknown `cert.certificateLevel`.
+- `AuthenticationResponseValidator::validate()` checks the certificate and the session response more strictly:
+  - a Non-Qualified certificate must carry the EU policy OID `0.4.0.2042.1.1` next to the Smart-ID one;
+  - a certificate with the `clientAuth` Extended Key Usage must also have the `keyEncipherment` and `dataEncipherment` key usages, while one with the Smart-ID authentication Extended Key Usage needs only `digitalSignature`;
+  - `result.documentNumber` and the `maskGenAlgorithm` and `trailerField` signature algorithm parameters are required;
+  - `signature.serverRandom` must be Base64 of at least 24 characters, `signature.userChallenge` a Base64URL-encoded SHA-256 digest and `signature.flowType` a supported flow.
+
 ## [3.0.0] - 2026-03-13
 
 Complete rewrite of the SDK to support **Smart-ID RP API v3**. This release is not backwards compatible with 2.x.

@@ -37,6 +37,7 @@ use phpseclib3\File\X509;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Sk\SmartId\Enum\CertificateLevel;
+use Sk\SmartId\Enum\FlowType;
 use Sk\SmartId\Enum\SchemeName;
 use Sk\SmartId\Exception\SmartIdException;
 use Sk\SmartId\Exception\ValidationException;
@@ -57,11 +58,20 @@ class AuthenticationResponseValidator
     /** OID for EU Qualified Certificate Policy for electronic signatures */
     private const POLICY_OID_EU_QCP = '0.4.0.2042.1.2';
 
+    /** OID for EU Normalized Certificate Policy, carried by Non-Qualified Smart-ID certificates */
+    private const POLICY_OID_EU_NCP = '0.4.0.2042.1.1';
+
     /** OID for Smart-ID authentication Extended Key Usage (April 2025+) */
     private const EKU_OID_SMART_ID_AUTH = '1.3.6.1.4.1.62306.5.7.0';
 
     /** OID for TLS Web Client Authentication Extended Key Usage */
     private const EKU_OID_CLIENT_AUTH = '1.3.6.1.5.5.7.3.2';
+
+    /** Name that OpenSSL prints for the TLS Web Client Authentication Extended Key Usage */
+    private const EKU_NAME_CLIENT_AUTH = 'TLS Web Client Authentication';
+
+    /** Minimum length of the Base64-encoded signature.serverRandom */
+    private const SERVER_RANDOM_MIN_LENGTH = 24;
 
     /** OID for id-pda-dateOfBirth attribute */
     private const DOB_ATTRIBUTE_OID = '1.3.6.1.5.5.7.9.1';
@@ -120,7 +130,8 @@ class AuthenticationResponseValidator
 
     /**
      * Verify session secret for Web2App/App2App flows.
-     * Must be called BEFORE validate() when using Web2App or App2App flows.
+     * validate() runs this check itself for those flows when it is given the sessionSecret and the
+     * sessionSecretDigest, and rejects the response when either is missing.
      *
      * Verifies that SHA-256(Base64Decode(sessionSecret)) encoded as Base64URL
      * matches the sessionSecretDigest parameter from the callback URL.
@@ -148,7 +159,8 @@ class AuthenticationResponseValidator
 
     /**
      * Verify user challenge for Web2App/App2App authentication flows.
-     * Must be called when using Web2App or App2App flows.
+     * validate() runs this check itself for those flows when it is given the userChallengeVerifier,
+     * and rejects the response when the verifier is missing.
      *
      * Verifies that SHA-256(userChallengeVerifier) encoded as Base64URL
      * matches the signature.userChallenge from the session response.
@@ -175,7 +187,19 @@ class AuthenticationResponseValidator
      * @param string $interactionsBase64 Base64-encoded interactions JSON as sent in the initial request
      * @param string|null $initialCallbackUrl Callback URL if Web2App flow was used, null otherwise
      * @param string|null $brokeredRpName Brokered RP name if acting as broker, null otherwise
+     * @param CertificateLevel|null $requiredCertificateLevel Lowest certificate level to accept. QUALIFIED when
+     *                                                         omitted or null, as in the Smart-ID API. Pass ADVANCED
+     *                                                         to also accept Non-Qualified certificates
      * @param SchemeName $schemeName Scheme name for the target environment
+     * @param string|null $userChallengeVerifier The userChallengeVerifier query parameter from the callback URL.
+     *                                           Required when the session was completed through the Web2App or
+     *                                           App2App flow, ignored for other flows
+     * @param string|null $sessionSecret The sessionSecret from the initial session response (Base64-encoded).
+     *                                   Required when the session was completed through the Web2App or
+     *                                   App2App flow, ignored for other flows
+     * @param string|null $sessionSecretDigest The sessionSecretDigest query parameter from the callback URL.
+     *                                         Required when the session was completed through the Web2App or
+     *                                         App2App flow, ignored for other flows
      *
      * @throws SmartIdException
      * @throws ValidationException
@@ -189,6 +213,9 @@ class AuthenticationResponseValidator
         ?string $brokeredRpName = null,
         ?CertificateLevel $requiredCertificateLevel = null,
         SchemeName $schemeName = SchemeName::PRODUCTION,
+        ?string $userChallengeVerifier = null,
+        ?string $sessionSecret = null,
+        ?string $sessionSecretDigest = null,
     ): AuthenticationIdentity {
         $this->logger->info('Starting authentication response validation');
 
@@ -200,6 +227,10 @@ class AuthenticationResponseValidator
             $result = $sessionStatus->getResult();
             if ($result === null || !$result->isOk()) {
                 throw new ValidationException('Session result is not OK');
+            }
+
+            if (($result->getDocumentNumber() ?? '') === '') {
+                throw new ValidationException('Document number is missing from session response');
             }
 
             $signatureProtocol = $sessionStatus->getSignatureProtocol();
@@ -223,9 +254,13 @@ class AuthenticationResponseValidator
                 throw new ValidationException('No trusted CA certificates configured');
             }
 
-            if ($requiredCertificateLevel !== null) {
-                $this->verifyCertificateLevel($cert, $requiredCertificateLevel);
-            }
+            $this->verifyCallbackBinding($signature, $sessionSecret, $sessionSecretDigest, $userChallengeVerifier);
+
+            $reportedCertificateLevel = $this->resolveReportedCertificateLevel($cert);
+            $this->verifyCertificateLevel(
+                $reportedCertificateLevel,
+                $requiredCertificateLevel ?? CertificateLevel::QUALIFIED,
+            );
 
             $certPem = $cert->getPemEncodedCertificate();
             $certInfo = $this->parseCertificate($certPem);
@@ -237,7 +272,7 @@ class AuthenticationResponseValidator
             $this->logger->debug('Verifying certificate revocation status');
             $this->verifyCertificateRevocation($cert);
             $this->logger->debug('Verifying certificate policies');
-            $this->verifyCertificatePolicies($certInfo);
+            $this->verifyCertificatePolicies($certInfo, $reportedCertificateLevel);
             $this->logger->debug('Verifying certificate purpose');
             $this->verifyCertificatePurpose($certInfo);
 
@@ -267,23 +302,84 @@ class AuthenticationResponseValidator
     }
 
     /**
+     * Require and verify the callback values when the session was completed through a
+     * same-device flow (Web2App or App2App): the sessionSecretDigest and userChallengeVerifier
+     * from the callback URL, and the sessionSecret from the initial session response.
+     *
+     * The sessionSecretDigest shows that the callback belongs to this session. The
+     * userChallengeVerifier is handed only to the browser or app that the Smart-ID app redirects
+     * to, so checking it ties the session response to the device that completed the authentication.
+     * Other flows have no callback and are not affected.
+     *
+     * The flowType and userChallenge read here are both part of the ACSP_V2 payload,
+     * so the signature check later in validate() rejects a response where either was altered.
+     *
      * @throws ValidationException
      */
-    private function verifyCertificateLevel(SessionCertificate $cert, CertificateLevel $required): void
-    {
-        $actualLevel = CertificateLevel::tryFromString($cert->getCertificateLevel());
+    private function verifyCallbackBinding(
+        SessionSignature $signature,
+        ?string $sessionSecret,
+        ?string $sessionSecretDigest,
+        ?string $userChallengeVerifier,
+    ): void {
+        $flowType = FlowType::fromString($signature->getFlowType() ?? '');
+        if ($flowType !== FlowType::WEB2APP && $flowType !== FlowType::APP2APP) {
+            return;
+        }
 
-        if ($actualLevel === null) {
+        if (
+            $sessionSecret === null || $sessionSecret === ''
+            || $sessionSecretDigest === null || $sessionSecretDigest === ''
+        ) {
+            throw new ValidationException(
+                sprintf(
+                    'sessionSecret from the session response and sessionSecretDigest from the callback URL '
+                    . 'are required to validate a %s flow response',
+                    $flowType->value,
+                ),
+            );
+        }
+
+        $this->verifySessionSecret($sessionSecret, $sessionSecretDigest);
+
+        if ($userChallengeVerifier === null || $userChallengeVerifier === '') {
+            throw new ValidationException(
+                sprintf(
+                    'userChallengeVerifier from the callback URL is required to validate a %s flow response',
+                    $flowType->value,
+                ),
+            );
+        }
+
+        $this->verifyUserChallenge($userChallengeVerifier, $signature->getUserChallenge() ?? '');
+    }
+
+    /**
+     * @throws ValidationException
+     */
+    private function resolveReportedCertificateLevel(SessionCertificate $cert): CertificateLevel
+    {
+        $reportedLevel = CertificateLevel::tryFromString($cert->getCertificateLevel());
+
+        if ($reportedLevel === null) {
             throw new ValidationException(
                 sprintf('Unknown certificate level: %s', $cert->getCertificateLevel()),
             );
         }
 
-        if (!$actualLevel->meetsRequirement($required)) {
+        return $reportedLevel;
+    }
+
+    /**
+     * @throws ValidationException
+     */
+    private function verifyCertificateLevel(CertificateLevel $reportedLevel, CertificateLevel $required): void
+    {
+        if (!$reportedLevel->meetsRequirement($required)) {
             throw new ValidationException(
                 sprintf(
                     'Certificate level %s does not meet required level %s',
-                    $actualLevel->value,
+                    $reportedLevel->value,
                     $required->value,
                 ),
             );
@@ -439,15 +535,18 @@ class AuthenticationResponseValidator
      * Non-qualified Smart-ID certs must have:
      *   - 1.3.6.1.4.1.10015.17.1 (SK Smart-ID Non-Qualified policy)
      *
+     * The certificate level reported in the session response is not covered by the ACSP_V2
+     * signature, so it is only accepted when the policies of the certificate confirm it.
+     *
      * @param array<string, mixed> $certInfo
      * @throws ValidationException
      */
-    private function verifyCertificatePolicies(array $certInfo): void
+    private function verifyCertificatePolicies(array $certInfo, CertificateLevel $reportedLevel): void
     {
-        $policies = $certInfo['extensions']['certificatePolicies'] ?? '';
+        $policyOids = $this->extractCertificatePolicyOids($certInfo);
 
-        $hasQualifiedPolicy = str_contains($policies, self::POLICY_OID_QUALIFIED);
-        $hasNonQualifiedPolicy = str_contains($policies, self::POLICY_OID_NON_QUALIFIED);
+        $hasQualifiedPolicy = in_array(self::POLICY_OID_QUALIFIED, $policyOids, true);
+        $hasNonQualifiedPolicy = in_array(self::POLICY_OID_NON_QUALIFIED, $policyOids, true);
 
         if (!$hasQualifiedPolicy && !$hasNonQualifiedPolicy) {
             throw new ValidationException(
@@ -456,11 +555,49 @@ class AuthenticationResponseValidator
             );
         }
 
-        if ($hasQualifiedPolicy && !str_contains($policies, self::POLICY_OID_EU_QCP)) {
+        if ($hasQualifiedPolicy && !in_array(self::POLICY_OID_EU_QCP, $policyOids, true)) {
             throw new ValidationException(
                 'Qualified Smart-ID certificate is missing EU QCP policy OID ' . self::POLICY_OID_EU_QCP,
             );
         }
+
+        if (!$hasQualifiedPolicy && !in_array(self::POLICY_OID_EU_NCP, $policyOids, true)) {
+            throw new ValidationException(
+                'Non-Qualified Smart-ID certificate is missing EU NCP policy OID ' . self::POLICY_OID_EU_NCP,
+            );
+        }
+
+        $certificateLevel = $hasQualifiedPolicy ? CertificateLevel::QUALIFIED : CertificateLevel::ADVANCED;
+        if ($certificateLevel !== $reportedLevel) {
+            throw new ValidationException(
+                sprintf(
+                    'Certificate level %s in the session response does not match the certificate, '
+                    . 'whose policies identify it as %s',
+                    $reportedLevel->value,
+                    $certificateLevel->value,
+                ),
+            );
+        }
+    }
+
+    /**
+     * Read the policy OIDs from the Certificate Policies extension as parsed by OpenSSL,
+     * which prints one "Policy: <OID>" line per policy. Returning whole OIDs lets callers
+     * compare them exactly, so 1.3.6.1.4.1.10015.17.1 is not mistaken for 1.3.6.1.4.1.10015.17.10.
+     *
+     * @param array<string, mixed> $certInfo
+     * @return string[]
+     */
+    private function extractCertificatePolicyOids(array $certInfo): array
+    {
+        $policies = $certInfo['extensions']['certificatePolicies'] ?? null;
+        if (!is_string($policies)) {
+            return [];
+        }
+
+        preg_match_all('/^\s*Policy:\s*([0-9]+(?:\.[0-9]+)+)\s*$/m', $policies, $matches);
+
+        return $matches[1];
     }
 
     /**
@@ -470,24 +607,56 @@ class AuthenticationResponseValidator
     private function verifyCertificatePurpose(array $certInfo): void
     {
         // Check key usage includes digitalSignature
-        $keyUsage = $certInfo['extensions']['keyUsage'] ?? '';
-        if (stripos($keyUsage, 'Digital Signature') === false) {
+        $keyUsages = $this->extractExtensionEntries($certInfo, 'keyUsage');
+        if (!in_array('digital signature', $keyUsages, true)) {
             throw new ValidationException('Certificate key usage does not include digitalSignature');
         }
 
         // Check Extended Key Usage for Smart-ID authentication
         // New certs (April 2025+): Smart-ID authentication OID 1.3.6.1.4.1.62306.5.7.0
         // Older certs: id-kp-clientAuth OID 1.3.6.1.5.5.7.3.2
-        $extKeyUsage = $certInfo['extensions']['extendedKeyUsage'] ?? '';
-        $hasSmartIdAuthEku = str_contains($extKeyUsage, self::EKU_OID_SMART_ID_AUTH);
-        $hasClientAuthEku = str_contains($extKeyUsage, self::EKU_OID_CLIENT_AUTH)
-            || stripos($extKeyUsage, 'TLS Web Client Authentication') !== false;
+        $extendedKeyUsages = $this->extractExtensionEntries($certInfo, 'extendedKeyUsage');
+        $hasSmartIdAuthEku = in_array(self::EKU_OID_SMART_ID_AUTH, $extendedKeyUsages, true);
+        $hasClientAuthEku = in_array(self::EKU_OID_CLIENT_AUTH, $extendedKeyUsages, true)
+            || in_array(strtolower(self::EKU_NAME_CLIENT_AUTH), $extendedKeyUsages, true);
 
         if (!$hasSmartIdAuthEku && !$hasClientAuthEku) {
             throw new ValidationException(
                 'Certificate does not have Smart-ID authentication or clientAuth Extended Key Usage',
             );
         }
+
+        // The older certificates, identified by clientAuth, also carry keyEncipherment and dataEncipherment
+        $hasEnciphermentKeyUsages = in_array('key encipherment', $keyUsages, true)
+            && in_array('data encipherment', $keyUsages, true);
+
+        if (!$hasSmartIdAuthEku && !$hasEnciphermentKeyUsages) {
+            throw new ValidationException(
+                'Certificate with clientAuth Extended Key Usage must also have '
+                . 'keyEncipherment and dataEncipherment key usage',
+            );
+        }
+    }
+
+    /**
+     * Read the entries of the Key Usage or Extended Key Usage extension as parsed by OpenSSL,
+     * which prints a comma-separated list with a known usage as its name and any other as its OID.
+     * Returning whole entries lets callers compare them exactly, so 1.3.6.1.4.1.62306.5.7.0
+     * is not mistaken for 1.3.6.1.4.1.62306.5.7.0.1.
+     *
+     * @param array<string, mixed> $certInfo
+     * @return string[] Lower-cased entries
+     */
+    private function extractExtensionEntries(array $certInfo, string $extension): array
+    {
+        $value = $certInfo['extensions'][$extension] ?? null;
+        if (!is_string($value)) {
+            return [];
+        }
+
+        $entries = preg_split('/[,\n]/', $value) ?: [];
+
+        return array_map(static fn (string $entry): string => strtolower(trim($entry)), $entries);
     }
 
     /**
@@ -532,6 +701,21 @@ class AuthenticationResponseValidator
         }
         if ($interactionTypeUsed === null || $interactionTypeUsed === '') {
             throw new ValidationException('interactionTypeUsed is required for ACSP_V2 signature verification');
+        }
+
+        if (strlen($serverRandom) < self::SERVER_RANDOM_MIN_LENGTH) {
+            throw new ValidationException(
+                sprintf('serverRandom must be at least %d characters long', self::SERVER_RANDOM_MIN_LENGTH),
+            );
+        }
+        if (preg_match('/^[a-zA-Z0-9+\/]+={0,2}$/D', $serverRandom) !== 1) {
+            throw new ValidationException('serverRandom is not Base64-encoded');
+        }
+        if (preg_match('/^[a-zA-Z0-9_-]{43}$/D', $userChallenge) !== 1) {
+            throw new ValidationException('userChallenge is not a Base64URL-encoded SHA-256 digest');
+        }
+        if (FlowType::fromString($flowType) === null) {
+            throw new ValidationException(sprintf('Unsupported flowType: %s', $flowType));
         }
 
         // Construct ACSP_V2 payload per documentation:
@@ -592,29 +776,40 @@ class AuthenticationResponseValidator
             );
         }
 
-        if ($parsed->getMaskGenAlgorithm() !== null && $parsed->getMaskGenAlgorithm() !== 'id-mgf1') {
+        if ($parsed->getMaskGenAlgorithm() === null) {
+            throw new ValidationException('signatureAlgorithmParameters.maskGenAlgorithm is missing');
+        }
+
+        if ($parsed->getMaskGenAlgorithm() !== 'id-mgf1') {
             throw new ValidationException(
                 sprintf('Unsupported maskGenAlgorithm: %s', $parsed->getMaskGenAlgorithm()),
             );
         }
 
-        if ($parsed->getMaskGenHashAlgorithm() !== null) {
-            $mgfHash = \Sk\SmartId\Enum\HashAlgorithm::fromString($parsed->getMaskGenHashAlgorithm());
-            if ($mgfHash === null) {
-                throw new ValidationException(
-                    sprintf('Unsupported maskGenAlgorithm hash: %s', $parsed->getMaskGenHashAlgorithm()),
-                );
-            }
-            if ($mgfHash !== $resolved) {
-                throw new ValidationException(
-                    'maskGenAlgorithm hashAlgorithm does not match signatureAlgorithmParameters hashAlgorithm',
-                );
-            }
+        if ($parsed->getMaskGenHashAlgorithm() === null) {
+            throw new ValidationException(
+                'signatureAlgorithmParameters.maskGenAlgorithm.parameters.hashAlgorithm is missing',
+            );
+        }
+
+        $mgfHash = \Sk\SmartId\Enum\HashAlgorithm::fromString($parsed->getMaskGenHashAlgorithm());
+        if ($mgfHash === null) {
+            throw new ValidationException(
+                sprintf('Unsupported maskGenAlgorithm hash: %s', $parsed->getMaskGenHashAlgorithm()),
+            );
+        }
+        if ($mgfHash !== $resolved) {
+            throw new ValidationException(
+                'maskGenAlgorithm hashAlgorithm does not match signatureAlgorithmParameters hashAlgorithm',
+            );
+        }
+
+        if ($parsed->getTrailerField() === null) {
+            throw new ValidationException('signatureAlgorithmParameters.trailerField is missing');
         }
 
         if (
-            $parsed->getTrailerField() !== null
-            && strcasecmp($parsed->getTrailerField(), 'BC') !== 0
+            strcasecmp($parsed->getTrailerField(), 'BC') !== 0
             && strcasecmp($parsed->getTrailerField(), '0xBC') !== 0
         ) {
             throw new ValidationException(

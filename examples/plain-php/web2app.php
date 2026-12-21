@@ -345,33 +345,16 @@ if (isset($_GET['action'])) {
                     $checks = [];
 
                     // =========================================================
-                    // STEP 1: Verify sessionSecretDigest from callback URL
-                    // Proves the callback came from Smart-ID (not spoofed)
-                    // Uses CallbackUrlUtil which throws ValidationException on mismatch
-                    // =========================================================
-                    CallbackUrlUtil::validateSessionSecretDigest(
-                        $authData['callbackSessionSecretDigest'],
-                        $authData['sessionSecret'],
-                    );
-                    $checks[] = ['label' => 'Session secret digest', 'ok' => true];
-
-                    // =========================================================
-                    // STEP 2: Verify userChallengeVerifier from callback URL
-                    // Proves the user actually completed authentication
-                    // =========================================================
-                    if ($status->getSignature() !== null) {
-                        $validator = $client->createAuthenticationResponseValidator();
-                        $validator->verifyUserChallenge(
-                            $authData['callbackUserChallengeVerifier'],
-                            $status->getSignature()->getUserChallenge(),
-                        );
-                        $checks[] = ['label' => 'User challenge verifier', 'ok' => true];
-                    }
-
-                    // =========================================================
-                    // STEP 3: Full response validation
-                    // Certificate trust, basic constraints, policies, purpose,
+                    // Full response validation
+                    // sessionSecretDigest and userChallengeVerifier from the callback
+                    // URL, certificate trust, basic constraints, policies, purpose,
                     // ACSP_V2 signature verification — everything
+                    //
+                    // The sessionSecretDigest proves the callback belongs to this
+                    // session (not spoofed). The userChallengeVerifier proves that
+                    // this browser is the one the Smart-ID app redirected to.
+                    // validate() rejects a Web2App response when either is missing
+                    // or does not match.
                     // =========================================================
                     // Create validator via client (OCSP revocation checking is enabled automatically)
                     $validator = $client->createAuthenticationResponseValidator();
@@ -390,6 +373,9 @@ if (isset($_GET['action'])) {
                         $authData['callbackUrl'],
                         requiredCertificateLevel: CertificateLevel::QUALIFIED,
                         schemeName: $isProduction ? SchemeName::PRODUCTION : SchemeName::DEMO,
+                        userChallengeVerifier: $authData['callbackUserChallengeVerifier'] ?? null,
+                        sessionSecret: $authData['sessionSecret'] ?? null,
+                        sessionSecretDigest: $authData['callbackSessionSecretDigest'] ?? null,
                     );
 
                     // Prevent session fixation: regenerate session ID after successful authentication
@@ -398,6 +384,8 @@ if (isset($_GET['action'])) {
                     }
                     session_regenerate_id(true);
 
+                    $checks[] = ['label' => 'Session secret digest', 'ok' => true];
+                    $checks[] = ['label' => 'User challenge verifier', 'ok' => true];
                     $checks[] = ['label' => 'Certificate trust chain', 'ok' => true];
                     $checks[] = ['label' => 'Basic constraints (CA:FALSE)', 'ok' => true];
                     $checks[] = ['label' => 'Certificate policies', 'ok' => true];
