@@ -30,6 +30,7 @@ declare(strict_types=1);
 
 namespace Sk\SmartId\Tests\Model;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Sk\SmartId\Model\AuthenticationIdentity;
@@ -391,5 +392,91 @@ class AuthenticationIdentityTest extends TestCase
         $identity = new AuthenticationIdentity('John', 'Doe', '1234', 'LV');
 
         $this->assertNull($identity->getDateOfBirth());
+    }
+
+    /**
+     * Belgian number with the check digits for the given century.
+     */
+    private static function belgianNumber(string $firstNineDigits, bool $bornIn2000OrLater): string
+    {
+        $number = (int) $firstNineDigits + ($bornIn2000OrLater ? 2000000000 : 0);
+
+        return $firstNineDigits . sprintf('%02d', 97 - $number % 97);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function belgianDateOfBirthProvider(): array
+    {
+        return [
+            'born in 1985, published example' => ['85073003328', '1985-07-30'],
+            'born in 1900s' => [self::belgianNumber('900515001', false), '1990-05-15'],
+            'born in 2000s' => [self::belgianNumber('010203001', true), '2001-02-03'],
+            'same digits, born in 1900s' => [self::belgianNumber('010203001', false), '1901-02-03'],
+            'leap day in 2000' => [self::belgianNumber('000229001', true), '2000-02-29'],
+            'check digits 97' => ['85010101697', '1985-01-01'],
+            'BIS number, month + 20' => [self::belgianNumber('853230001', false), '1985-12-30'],
+            'BIS number, month + 40' => [self::belgianNumber('854730001', false), '1985-07-30'],
+            'BIS number, month + 40, born in 2000s' => [self::belgianNumber('055230001', true), '2005-12-30'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('belgianDateOfBirthProvider')]
+    public function getDateOfBirthWorksForBelgium(string $identityCode, string $expected): void
+    {
+        $identity = new AuthenticationIdentity('Jan', 'Peeters', $identityCode, 'BE');
+
+        $this->assertSame($expected . ' 00:00:00', $identity->getDateOfBirth()?->format('Y-m-d H:i:s'));
+        $this->assertNotNull($identity->getAge());
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function invalidBelgianNumberProvider(): array
+    {
+        return [
+            'wrong check digits' => ['85073003329'],
+            'check digits 00' => ['85010101600'],
+            'too short' => ['8507300332'],
+            'too long' => ['850730033280'],
+            'with separators' => ['85.07.30-033.28'],
+            'trailing newline' => ["85073003328\n"],
+            'not digits' => ['8507300332A'],
+            'empty' => [''],
+            'unknown month' => [self::belgianNumber('850030001', false)],
+            'month 13' => [self::belgianNumber('851330001', false)],
+            'month 20' => [self::belgianNumber('852030001', false)],
+            'month 33' => [self::belgianNumber('853330001', false)],
+            'month 40' => [self::belgianNumber('854030001', false)],
+            'month 53' => [self::belgianNumber('855330001', false)],
+            'day 31 in April' => [self::belgianNumber('850431001', false)],
+            'unknown day' => [self::belgianNumber('850700001', false)],
+            'leap day in 1900' => [self::belgianNumber('000229001', false)],
+            'number of an identity card' => ['590082394654'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('invalidBelgianNumberProvider')]
+    public function getDateOfBirthReturnsNullForInvalidBelgianNumber(string $identityCode): void
+    {
+        $identity = new AuthenticationIdentity('Jan', 'Peeters', $identityCode, 'BE');
+
+        $this->assertNull($identity->getDateOfBirth());
+        $this->assertNull($identity->getAge());
+    }
+
+    #[Test]
+    public function documentNumberIsNotReadAsPersonalCode(): void
+    {
+        // Begins like a personal code
+        $identity = new AuthenticationIdentity('Jonas', 'Jonaitis', '21012055', 'LT');
+
+        $this->assertNull($identity->getDateOfBirth());
+        $this->assertNull($identity->getAge());
+        $this->assertNull($identity->getGender());
     }
 }

@@ -40,6 +40,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Sk\SmartId\Enum\CertificateLevel;
+use Sk\SmartId\Enum\HashAlgorithm;
 use Sk\SmartId\Exception\ValidationException;
 use Sk\SmartId\Session\SessionCertificate;
 use Sk\SmartId\Session\SessionResult;
@@ -129,6 +130,8 @@ class AuthenticationResponseValidatorTest extends TestCase
         string $flowType = self::TEST_FLOW_TYPE,
         string $userChallenge = self::TEST_USER_CHALLENGE,
         string $initialCallbackUrl = '',
+        HashAlgorithm $hashAlgorithm = HashAlgorithm::SHA256,
+        ?int $actualSaltLength = null,
     ): SessionStatus {
         $interactionsHash = hash('sha256', self::TEST_INTERACTIONS_BASE64, true);
         $interactionsHashBase64 = base64_encode($interactionsHash);
@@ -152,21 +155,21 @@ class AuthenticationResponseValidatorTest extends TestCase
 
         // @phpstan-ignore-next-line
         $rsaKey = $loaded
-            ->withHash('sha256')
-            ->withMGFHash('sha256')
+            ->withHash($hashAlgorithm->getDigestAlgorithm())
+            ->withMGFHash($hashAlgorithm->getDigestAlgorithm())
             ->withPadding(RSA::SIGNATURE_PSS)
-            ->withSaltLength(32);
+            ->withSaltLength($actualSaltLength ?? $hashAlgorithm->getHashLength());
 
         // @phpstan-ignore method.nonObject
         $signatureBytes = $rsaKey->sign($acspV2Payload);
         $signatureBase64 = base64_encode($signatureBytes);
 
         $algorithmParams = new SignatureAlgorithmParameters(
-            hashAlgorithm: 'SHA-256',
-            saltLength: 32,
+            hashAlgorithm: $hashAlgorithm->value,
+            saltLength: $hashAlgorithm->getHashLength(),
             trailerField: '0xbc',
             maskGenAlgorithm: 'id-mgf1',
-            maskGenHashAlgorithm: 'SHA-256',
+            maskGenHashAlgorithm: $hashAlgorithm->value,
         );
 
         $signature = new SessionSignature(
@@ -2357,6 +2360,210 @@ class AuthenticationResponseValidatorTest extends TestCase
             $signature,
             'ACSP_V2',
             interactionTypeUsed: self::TEST_INTERACTION_TYPE_USED,
+        );
+    }
+
+    #[Test]
+    public function validateThrowsWhenIssuingCaHasExpired(): void
+    {
+        $ca = IssuedCertificate::issueCa('Root', notBefore: '-2 years', notAfter: '-1 year');
+        $user = IssuedCertificate::issueUser($ca);
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([$ca->pem]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('Certificate is not signed by a trusted CA: CA certificate /O=Test/CN=Root has expired');
+
+        $validator->validate(
+            self::signSessionStatus($user->getBase64Der(), $user->getKeyPem(), 'QUALIFIED'),
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+        );
+    }
+
+    #[Test]
+    public function validateSkipsUnreadableCaCertificateWithOcspChecker(): void
+    {
+        $dir = self::getTestEndEntityCertsDir();
+        $mock = new \GuzzleHttp\Handler\MockHandler([
+            new \GuzzleHttp\Psr7\Response(
+                200,
+                ['Content-Type' => 'application/ocsp-response'],
+                file_get_contents($dir . DIRECTORY_SEPARATOR . 'ocsp_response_good.der'),
+            ),
+        ]);
+        $factory = new HttpFactory();
+        $ocspChecker = new OcspCertificateRevocationChecker(
+            new Client(['handler' => \GuzzleHttp\HandlerStack::create($mock)]),
+            $factory,
+            $factory,
+            maxResponseAgeSeconds: 0,
+            useNonce: false,
+            requireEmbeddedResponderCert: false,
+        );
+
+        $validator = new AuthenticationResponseValidator(ocspChecker: $ocspChecker);
+        $validator->setTrustedCaCertificates(['not a certificate', self::getTestCaCertPem()]);
+
+        $identity = $validator->validate(
+            self::createSignedSessionStatus('ocsp_ee', 'ADVANCED'),
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+            requiredCertificateLevel: CertificateLevel::ADVANCED,
+        );
+
+        $this->assertSame('OCSPUSER', $identity->getGivenName());
+    }
+
+    /**
+     * @return array<string, array{HashAlgorithm}>
+     */
+    public static function hashAlgorithmProvider(): array
+    {
+        $cases = [];
+        foreach (HashAlgorithm::cases() as $hashAlgorithm) {
+            $cases[$hashAlgorithm->value] = [$hashAlgorithm];
+        }
+
+        return $cases;
+    }
+
+    #[Test]
+    #[DataProvider('hashAlgorithmProvider')]
+    public function validateAcceptsEverySupportedHashAlgorithm(HashAlgorithm $hashAlgorithm): void
+    {
+        $dir = self::getTestEndEntityCertsDir() . DIRECTORY_SEPARATOR;
+        $status = self::signSessionStatus(
+            self::pemToBase64($dir . 'qualified_smartid_ee.pem.crt'),
+            file_get_contents($dir . 'qualified_smartid_ee.key.pem'),
+            'QUALIFIED',
+            hashAlgorithm: $hashAlgorithm,
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $identity = $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+
+        $this->assertSame('30303039914', $identity->getIdentityCode());
+    }
+
+    private static function getSaltLengthDiscovery(): bool
+    {
+        return (new \ReflectionProperty(RSA::class, 'autoSaltLength'))->getValue();
+    }
+
+    /**
+     * @return array<string, array{int|null, bool}>
+     */
+    public static function saltLengthProvider(): array
+    {
+        return [
+            'reported salt, discovery enabled' => [null, true],
+            'reported salt, discovery disabled' => [null, false],
+            'no salt, discovery enabled' => [0, true],
+            'no salt, discovery disabled' => [0, false],
+            'shorter salt, discovery enabled' => [20, true],
+            'longer salt, discovery enabled' => [64, true],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('saltLengthProvider')]
+    public function validateRequiresTheReportedSaltLengthAndRestoresTheGlobalSetting(
+        ?int $actualSaltLength,
+        bool $discoveryEnabled,
+    ): void {
+        $dir = self::getTestEndEntityCertsDir() . DIRECTORY_SEPARATOR;
+        $status = self::signSessionStatus(
+            self::pemToBase64($dir . 'qualified_smartid_ee.pem.crt'),
+            file_get_contents($dir . 'qualified_smartid_ee.key.pem'),
+            'QUALIFIED',
+            actualSaltLength: $actualSaltLength,
+        );
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([self::getTestCaCertPem()]);
+
+        $error = null;
+        $discoveryEnabled ? RSA::enableSaltLengthDiscovery() : RSA::disableSaltLengthDiscovery();
+
+        try {
+            $validator->validate($status, self::TEST_RP_CHALLENGE, self::TEST_RP_NAME, self::TEST_INTERACTIONS_BASE64);
+        } catch (ValidationException $e) {
+            $error = $e->getMessage();
+        } finally {
+            $discoveryAfterwards = self::getSaltLengthDiscovery();
+            RSA::enableSaltLengthDiscovery();
+        }
+
+        $this->assertSame($actualSaltLength === null ? null : 'RSA-PSS signature verification failed', $error);
+        $this->assertSame($discoveryEnabled, $discoveryAfterwards);
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function serialNumberProvider(): array
+    {
+        return [
+            'personal number' => ['PNOEE-30303039914', 'EE', '30303039914'],
+            'Latvian personal number' => ['PNOLV-329999-00007', 'LV', '329999-00007'],
+            'passport' => ['PASDE-X1234', 'DE', 'X1234'],
+            'identity card' => ['IDCEE-AA0000000', 'EE', 'AA0000000'],
+            'tax identification number' => ['TINES-00000000T', 'ES', '00000000T'],
+            'deprecated tax reference number' => ['TAXPL-1234567890', 'PL', '1234567890'],
+            'national scheme' => ['EI:SE-200007292386', 'SE', '200007292386'],
+            'bare country' => ['EE30303039917', 'EE', '30303039917'],
+            'no country' => ['12345678', 'FI', '12345678'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('serialNumberProvider')]
+    public function validateReadsEveryIdentityTypeFromTheSerialNumber(
+        string $serialNumber,
+        string $expectedCountry,
+        string $expectedIdentityCode,
+    ): void {
+        $ca = IssuedCertificate::issueCa('Root');
+        // The subject country is the fallback
+        $user = IssuedCertificate::issueUser($ca, subject: ['C' => 'FI', 'CN' => 'Test', 'serialNumber' => $serialNumber]);
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([$ca->pem]);
+
+        $identity = $validator->validate(
+            self::signSessionStatus($user->getBase64Der(), $user->getKeyPem(), 'QUALIFIED'),
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
+        );
+
+        $this->assertSame($expectedCountry, $identity->getCountry());
+        $this->assertSame($expectedIdentityCode, $identity->getIdentityCode());
+    }
+
+    #[Test]
+    public function validateThrowsWhenSerialNumberIsMissing(): void
+    {
+        $ca = IssuedCertificate::issueCa('Root');
+        $user = IssuedCertificate::issueUser($ca, subject: ['C' => 'EE', 'CN' => 'Test']);
+
+        $validator = new AuthenticationResponseValidator();
+        $validator->setTrustedCaCertificates([$ca->pem]);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('Certificate subject does not contain a serialNumber');
+
+        $validator->validate(
+            self::signSessionStatus($user->getBase64Der(), $user->getKeyPem(), 'QUALIFIED'),
+            self::TEST_RP_CHALLENGE,
+            self::TEST_RP_NAME,
+            self::TEST_INTERACTIONS_BASE64,
         );
     }
 }

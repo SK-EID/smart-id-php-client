@@ -16,7 +16,7 @@
     "ext-json": "*",
     "ext-curl": "*",
     "ext-openssl": "*",
-    "phpseclib/phpseclib": "~3.0",
+    "phpseclib/phpseclib": "^3.0.59",
     "guzzlehttp/guzzle": "^7.0",
     "guzzlehttp/psr7": "^2.0",
     "psr/log": "^3.0"

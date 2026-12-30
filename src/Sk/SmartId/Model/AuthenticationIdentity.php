@@ -71,7 +71,7 @@ class AuthenticationIdentity
      *
      * First checks if DOB was extracted from the certificate's Subject Directory
      * Attributes extension. If not present, falls back to parsing the national
-     * identity number for Baltic countries (EE, LT, and older LV codes).
+     * identity number for Baltic countries (EE, LT, and older LV codes) and Belgium.
      *
      * Latvian personal codes issued after July 1st 2017 (starting with "32"-"39")
      * do not carry date-of-birth in the identity code — only the certificate
@@ -86,6 +86,7 @@ class AuthenticationIdentity
         return match (strtoupper($this->country)) {
             'EE', 'LT' => $this->parseEeLtDateOfBirth(),
             'LV' => $this->parseLvDateOfBirth(),
+            'BE' => $this->parseBeDateOfBirth(),
             default => null,
         };
     }
@@ -99,7 +100,7 @@ class AuthenticationIdentity
      */
     private function parseEeLtDateOfBirth(): ?\DateTimeImmutable
     {
-        if (strlen($this->identityCode) < 7 || !ctype_digit(substr($this->identityCode, 0, 7))) {
+        if (!$this->hasEeLtCodeFormat()) {
             return null;
         }
 
@@ -167,6 +168,49 @@ class AuthenticationIdentity
         return $this->parseDateString($century . $yearTwoDigit, $month, $dayPart);
     }
 
+    /**
+     * Parse date of birth from Belgian identity code.
+     *
+     * The check digits tell the century, and some codes have 20 or 40 added to the month.
+     */
+    private function parseBeDateOfBirth(): ?\DateTimeImmutable
+    {
+        if (preg_match('/^[0-9]{11}$/D', $this->identityCode) !== 1) {
+            return null;
+        }
+
+        $number = (int) substr($this->identityCode, 0, 9);
+        $century = match ((int) substr($this->identityCode, 9, 2)) {
+            97 - $number % 97 => '19',
+            97 - (2000000000 + $number) % 97 => '20',
+            default => null,
+        };
+
+        if ($century === null) {
+            return null;
+        }
+
+        $year = substr($this->identityCode, 0, 2);
+        $month = (int) substr($this->identityCode, 2, 2);
+        $day = substr($this->identityCode, 4, 2);
+
+        if ($month > 40) {
+            $month -= 40;
+        } elseif ($month > 20) {
+            $month -= 20;
+        }
+
+        return $this->parseDateString($century . $year, sprintf('%02d', $month), $day);
+    }
+
+    /**
+     * Check that the identity code has the format of an Estonian or Lithuanian personal code.
+     */
+    private function hasEeLtCodeFormat(): bool
+    {
+        return preg_match('/^[0-9]{11}$/D', $this->identityCode) === 1;
+    }
+
     private function parseDateString(string $fullYear, string $month, string $day): ?\DateTimeImmutable
     {
         $dateString = "{$fullYear}-{$month}-{$day}";
@@ -190,6 +234,10 @@ class AuthenticationIdentity
     public function getGender(): ?string
     {
         if (!in_array($this->country, ['EE', 'LV', 'LT'], true)) {
+            return null;
+        }
+
+        if ($this->country !== 'LV' && !$this->hasEeLtCodeFormat()) {
             return null;
         }
 

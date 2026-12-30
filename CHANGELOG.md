@@ -2,6 +2,23 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Security
+- `AuthenticationResponseValidator::validate()` checks the certificate chain and the response signature more strictly.
+- phpseclib 3.0.59 or later is required.
+
+### Added
+- Date of birth and age are supported for Belgian identity codes.
+
+### Changed
+- Responses with a certificate that has no identity code are rejected.
+- Date of birth, age and gender are `null` when an Estonian or Lithuanian identity code is not a personal code.
+
+### Fixed
+- The country and identity code are read correctly for all identity types. **Integrations that stored an identity of a type other than `PNO` need to update it.**
+- Responses signed with SHA-3 hash algorithms are accepted.
+
 ## [3.1.0] - 2026-12-22
 
 ### Security

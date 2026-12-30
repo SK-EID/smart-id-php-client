@@ -194,5 +194,4 @@ class TrustedCACertificateStore
 
         return $validator;
     }
-
 }

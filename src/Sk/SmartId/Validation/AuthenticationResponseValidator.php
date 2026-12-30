@@ -73,6 +73,9 @@ class AuthenticationResponseValidator
     /** Minimum length of the Base64-encoded signature.serverRandom */
     private const SERVER_RANDOM_MIN_LENGTH = 24;
 
+    /** Identity type, country and identity code, such as PNOEE-30303039914 */
+    private const ETSI_SERIAL_NUMBER_PATTERN = '/^(?:PAS|IDC|PNO|TAX|TIN|[A-Z0-9]{2}:)([A-Z]{2})-(.+)$/';
+
     /** OID for id-pda-dateOfBirth attribute */
     private const DOB_ATTRIBUTE_OID = '1.3.6.1.5.5.7.9.1';
 
@@ -126,7 +129,6 @@ class AuthenticationResponseValidator
 
         return $this;
     }
-
 
     /**
      * Verify session secret for Web2App/App2App flows.
@@ -266,7 +268,7 @@ class AuthenticationResponseValidator
             $certInfo = $this->parseCertificate($certPem);
 
             $this->logger->debug('Verifying certificate trust chain');
-            $this->verifyCertificateTrust($certPem, $certInfo);
+            (new CertificateChainValidator($this->logger))->validate($certPem, $this->getAllTrustedCaPems());
             $this->logger->debug('Verifying basic constraints');
             $this->verifyBasicConstraints($certInfo);
             $this->logger->debug('Verifying certificate revocation status');
@@ -405,38 +407,6 @@ class AuthenticationResponseValidator
         }
 
         return $certInfo;
-    }
-
-    /**
-     * @param array<string, mixed> $certInfo
-     * @throws ValidationException
-     */
-    private function verifyCertificateTrust(string $certPem, array $certInfo): void
-    {
-        $now = time();
-        if (isset($certInfo['validFrom_time_t']) && $certInfo['validFrom_time_t'] > $now) {
-            throw new ValidationException('Certificate is not yet valid');
-        }
-
-        if (isset($certInfo['validTo_time_t']) && $certInfo['validTo_time_t'] < $now) {
-            throw new ValidationException('Certificate has expired');
-        }
-
-        // Use phpseclib X509 for in-memory certificate chain validation.
-        // This walks the full chain from leaf through intermediates to root
-        // trust anchors without writing any data to disk.
-        $x509 = new X509();
-        X509::disableURLFetch();
-
-        foreach ($this->getAllTrustedCaPems() as $caPem) {
-            $x509->loadCA($caPem);
-        }
-
-        $x509->loadX509($certPem);
-
-        if (!$x509->validateSignature()) {
-            throw new ValidationException('Certificate is not signed by a trusted CA');
-        }
     }
 
     /**
@@ -840,7 +810,7 @@ class AuthenticationResponseValidator
                 throw new ValidationException('Expected RSA public key for RSA-PSS verification');
             }
 
-            // @phpstan-ignore-next-line (phpseclib fluent interface returns self but typed as mixed)
+            /** @var RSAPublicKey $rsaKey */
             $rsaKey = $loadedKey
                 ->withHash($hashAlgo)
                 ->withMGFHash($hashAlgo)
@@ -848,15 +818,44 @@ class AuthenticationResponseValidator
                 ->withSaltLength($saltLength);
 
             // Verify signature against UTF-8 bytes of ACSP_V2 payload
-            // phpseclib handles hashing internally as part of RSA-PSS
-            // @phpstan-ignore method.nonObject (phpseclib fluent interface)
-            if (!$rsaKey->verify($acspV2Payload, $signatureValue)) {
+            if (!$this->verifyWithExactSaltLength($rsaKey, $acspV2Payload, $signatureValue)) {
                 throw new ValidationException('RSA-PSS signature verification failed');
             }
         } catch (ValidationException $e) {
             throw $e;
         } catch (\Exception $e) {
             throw new ValidationException('RSA-PSS signature verification error: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Verify the signature with the expected salt length only.
+     * This is a global phpseclib setting, so it is restored afterwards.
+     */
+    private function verifyWithExactSaltLength(RSAPublicKey $key, string $message, string $signature): bool
+    {
+        $wasDiscoveryEnabled = $this->isSaltLengthDiscoveryEnabled();
+        RSA::disableSaltLengthDiscovery();
+
+        try {
+            // phpseclib handles hashing internally as part of RSA-PSS
+            return $key->verify($message, $signature) === true;
+        } finally {
+            if ($wasDiscoveryEnabled) {
+                RSA::enableSaltLengthDiscovery();
+            }
+        }
+    }
+
+    /**
+     * phpseclib has no getter for this setting.
+     */
+    private function isSaltLengthDiscoveryEnabled(): bool
+    {
+        try {
+            return (new \ReflectionProperty(RSA::class, 'autoSaltLength'))->getValue() !== false;
+        } catch (\ReflectionException) {
+            return true;
         }
     }
 
@@ -877,23 +876,19 @@ class AuthenticationResponseValidator
         $surname = $this->getSubjectField($subject, ['SN', 'surname']);
         $serialNumber = $this->getSubjectField($subject, ['serialNumber']);
 
-        $country = '';
-        $identityCode = '';
-
-        if ($serialNumber !== '') {
-            if (preg_match('/^PNO([A-Z]{2})-(.+)$/', $serialNumber, $matches)) {
-                $country = $matches[1];
-                $identityCode = $matches[2];
-            } elseif (preg_match('/^([A-Z]{2})(.+)$/', $serialNumber, $matches)) {
-                $country = $matches[1];
-                $identityCode = $matches[2];
-            } else {
-                $identityCode = $serialNumber;
-            }
+        if ($serialNumber === '') {
+            throw new ValidationException('Certificate subject does not contain a serialNumber');
         }
 
-        if ($country === '') {
+        if (
+            preg_match(self::ETSI_SERIAL_NUMBER_PATTERN, $serialNumber, $matches)
+            || preg_match('/^([A-Z]{2})(.+)$/', $serialNumber, $matches)
+        ) {
+            $country = $matches[1];
+            $identityCode = $matches[2];
+        } else {
             $country = $this->getSubjectField($subject, ['C']);
+            $identityCode = $serialNumber;
         }
 
         $dateOfBirth = $this->extractDateOfBirthFromCert($certInfo, $certPem);
@@ -942,7 +937,7 @@ class AuthenticationResponseValidator
 
         try {
             // Use phpseclib X509 parser — portable across all OpenSSL versions
-            $x509 = new \phpseclib3\File\X509();
+            $x509 = new X509();
             $parsed = $x509->loadX509($certPem);
 
             foreach ($parsed['tbsCertificate']['extensions'] ?? [] as $ext) {

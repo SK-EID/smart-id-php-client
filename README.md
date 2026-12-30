@@ -728,6 +728,8 @@ TrustedCACertificateStore::loadFromDefaults()->configureValidator($validator);
 // $store->configureValidator($validator);
 ```
 
+Configure every CA certificate of the chain, both the root and the intermediate ones, and keep them up to date. The user certificate must have a valid chain to a configured CA certificate, otherwise the validation fails with a `ValidationException` that tells the reason.
+
 ### OCSP certificate revocation checking
 
 OCSP revocation checking is enabled automatically when creating a validator via `SmartIdClient::createAuthenticationResponseValidator()`. The checker verifies that the end-entity certificate has not been revoked by reading the OCSP responder URL from the certificate's Authority Information Access (AIA) extension.
@@ -776,7 +778,7 @@ The validator performs the following checks:
 2. Signature protocol is `ACSP_V2`
 3. For Web2App and App2App flows, `sessionSecretDigest` from the callback URL matches the `sessionSecret`, and `userChallengeVerifier` from the callback URL matches `signature.userChallenge` (see [Web2App flow validation](#web2app-flow-validation))
 4. Certificate level reported in the session response is `QUALIFIED` or `ADVANCED` and meets the required level. The required level is `QUALIFIED` unless `requiredCertificateLevel: CertificateLevel::ADVANCED` is passed
-5. Certificate is signed by a trusted CA and within its validity period
+5. Certificate is within its validity period and has a valid chain to a trusted CA
 6. Certificate basic constraints (not a CA certificate)
 7. Certificate policies contain the Smart-ID scheme OID together with its EU policy OID (`0.4.0.2042.1.2` for Qualified, `0.4.0.2042.1.1` for Non-Qualified), and those OIDs confirm the certificate level reported in the session response
 8. Certificate key usage includes `digitalSignature`
@@ -784,6 +786,7 @@ The validator performs the following checks:
 10. `serverRandom` and `userChallenge` have the expected format and `flowType` is a supported flow
 11. `signatureAlgorithmParameters` validation (hashAlgorithm, saltLength, maskGenAlgorithm, trailerField, all required)
 12. RSA-PSS signature verification against the ACSP_V2 payload
+13. Certificate contains the identity code of the user
 
 ### Validating notification-based authentication
 
@@ -879,11 +882,15 @@ $identity->getFullName();     // e.g., 'QUALIFIED OK1 TESTNUMBER'
 $identity->getIdentityCode(); // e.g., '30303039914'
 $identity->getCountry();      // e.g., 'EE'
 
-// Additional methods for Baltic states (EE, LV, LT):
+// Read from the certificate, or from the identity code for EE, LV, LT and BE:
 $identity->getDateOfBirth();  // DateTimeImmutable or null
-$identity->getGender();       // 'M', 'F', or null
 $identity->getAge();          // int or null
+
+// Read from the identity code for EE, LV and LT:
+$identity->getGender();       // 'M', 'F', or null
 ```
+
+The country and identity code are read from the certificate. The identity code is usually a personal code, but it can also be the number of another identity document, such as a passport or an identity card.
 
 The document number can be retrieved from the session result for future requests:
 
@@ -1035,6 +1042,7 @@ The SDK supports optional [PSR-3](https://www.php-fig.org/psr/psr-3/) logging. P
 | Request builders | `debug` | Session initiated (session ID) |
 | `AuthenticationResponseValidator` | `info` | Validation start and success |
 | `AuthenticationResponseValidator` | `error` | Validation failed (error message) |
+| `AuthenticationResponseValidator` | `warning` | Trusted CA certificate skipped because it cannot be read |
 | `AuthenticationResponseValidator` | `debug` | Each validation step (trust chain, constraints, policies, signature) |
 | `OcspCertificateRevocationChecker` | `debug` | OCSP request/response and success |
 | `OcspCertificateRevocationChecker` | `warning` | OCSP check failure |
